@@ -63,7 +63,7 @@ export interface StickerJobRecord {
   sourceType: string;
   outputType: OutputType;
   soundEnabled: boolean;
-  soundMode: 'native_experimental' | 'fallback_separate' | 'none';
+  soundMode: 'native_field_134' | 'native_experimental' | 'fallback_separate' | 'none';
   inputFileSize: number | null;
   outputFileSize: number | null;
   dimensions: string | null;
@@ -132,6 +132,7 @@ export interface BotConfig {
   language: 'id' | 'en';
   communicationStyle: 'friendly' | 'formal';
   soundStickersEnabled: boolean;
+  soundStickerAllowFallback: boolean;
   maintenanceMode: boolean;
   retentionDays: number;
   updatedAt: string;
@@ -153,9 +154,16 @@ export type ConnectionState = 'connected' | 'disconnected' | 'connecting' | 'rec
 export interface SoundStickerCompatibility {
   baileysVersion: string;
   nativeProtoField134: boolean;
+  stickerAudioField26: boolean;
+  normalizeUnwrapsField134: boolean;
+  roundTripVerified: boolean;
   experimentalWireEncoderReady: boolean;
   configuredEnabled: boolean;
-  activeMode: 'experimental_field_134' | 'fallback_sticker_plus_audio';
+  nativeOnly: boolean;
+  allowFallback: boolean;
+  activeMode: 'native_field_134' | 'fallback_sticker_plus_audio' | 'disabled' | 'incompatible';
+  configValid: boolean;
+  configErrors: string[];
   notes: string;
 }
 

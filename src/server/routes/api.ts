@@ -67,7 +67,10 @@ export function createApiRouter(): Router {
     const botConfig = getBotConfig();
     const wa = whatsappManager.getStatus(true);
     const mediaCapabilities = await probeMediaCapabilities();
-    const soundStickerCompatibility = inspectSoundStickerSupport(botConfig.soundStickersEnabled);
+    const soundStickerCompatibility = inspectSoundStickerSupport(
+      botConfig.soundStickersEnabled,
+      botConfig.soundStickerAllowFallback
+    );
     const userStats = getUserStatistics();
     const bugStats = getBugStats();
     const admins = listAdmins();
@@ -454,6 +457,10 @@ export function createApiRouter(): Router {
             : undefined,
       soundStickersEnabled:
         typeof req.body?.soundStickersEnabled === 'boolean' ? req.body.soundStickersEnabled : undefined,
+      soundStickerAllowFallback:
+        typeof req.body?.soundStickerAllowFallback === 'boolean'
+          ? req.body.soundStickerAllowFallback
+          : undefined,
       maintenanceMode: typeof req.body?.maintenanceMode === 'boolean' ? req.body.maintenanceMode : undefined,
       retentionDays: typeof req.body?.retentionDays === 'number' ? req.body.retentionDays : undefined,
     });

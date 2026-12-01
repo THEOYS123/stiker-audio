@@ -170,9 +170,11 @@ export async function imageToWebpSticker(
 
 export async function imageToAnimatedWebp(
   inputBuffer: Buffer,
-  options: { durationSeconds?: number; packName?: string; publisher?: string } = {}
+  options: { durationSeconds?: number; packName?: string; publisher?: string; maxBytes?: number } = {}
 ): Promise<ProcessedImageResult> {
-  const duration = Math.min(5, Math.max(1, options.durationSeconds ?? 2));
+  const maxAllowed = Math.min(10, Math.max(1, appConfig.soundStickerAudioMaxSeconds));
+  const duration = Math.min(maxAllowed, Math.max(1, options.durationSeconds ?? 2));
+  const maxBytes = options.maxBytes ?? appConfig.soundStickerWebpMaxBytes;
   const runId = crypto.randomBytes(6).toString('hex');
   const pngPath = resolveConfinedTempPath(`img_anim_in_${runId}.png`);
   const outPath = resolveConfinedTempPath(`img_anim_out_${runId}.webp`);
@@ -189,34 +191,46 @@ export async function imageToAnimatedWebp(
 
     fs.writeFileSync(pngPath, normalizedPng);
 
-    await execFileAsync(
-      'ffmpeg',
-      [
-        '-y',
-        '-loop',
-        '1',
-        '-i',
-        pngPath,
-        '-t',
-        String(duration),
-        '-vf',
-        'fps=2,format=rgba',
-        '-vcodec',
-        'libwebp',
-        '-lossless',
-        '0',
-        '-q:v',
-        '75',
-        '-loop',
-        '0',
-        '-an',
-        outPath,
-      ],
-      { timeout: 15_000 }
-    );
+    const qualities = [75, 55, 38];
+    let webpBuffer: Buffer | null = null;
+    for (const q of qualities) {
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-loop',
+          '1',
+          '-i',
+          pngPath,
+          '-t',
+          String(duration),
+          '-vf',
+          'fps=4,format=rgba',
+          '-vcodec',
+          'libwebp',
+          '-lossless',
+          '0',
+          '-q:v',
+          String(q),
+          '-loop',
+          '0',
+          '-an',
+          '-vsync',
+          'cfr',
+          outPath,
+        ],
+        { timeout: 20_000 }
+      );
 
-    const raw = fs.readFileSync(outPath);
-    const webpBuffer = attachStickerExif(raw, options.packName, options.publisher);
+      const raw = fs.readFileSync(outPath);
+      webpBuffer = attachStickerExif(raw, options.packName, options.publisher);
+      if (webpBuffer.length <= maxBytes) break;
+    }
+
+    if (!webpBuffer) {
+      throw new Error('FFmpeg gagal membuat animated WebP dari gambar.');
+    }
+
     return {
       webpBuffer,
       width: 512,
@@ -273,8 +287,11 @@ export async function videoToAnimatedWebp(
     maxBytes?: number;
   } = {}
 ): Promise<ProcessedVideoResult> {
-  const maxDuration = Math.min(10, Math.max(1, options.durationSeconds ?? appConfig.defaultStickerDuration));
-  const maxBytes = options.maxBytes ?? 950 * 1024;
+  const maxDuration = Math.min(
+    appConfig.soundStickerAudioMaxSeconds,
+    Math.max(1, options.durationSeconds ?? appConfig.defaultStickerDuration)
+  );
+  const maxBytes = options.maxBytes ?? appConfig.soundStickerWebpMaxBytes;
   const runId = crypto.randomBytes(6).toString('hex');
   const inputPath = resolveConfinedTempPath(`vid_in_${runId}.bin`);
   const outputPath = resolveConfinedTempPath(`vid_out_${runId}.webp`);
@@ -291,6 +308,7 @@ export async function videoToAnimatedWebp(
       { fps: 15, quality: 65, scale: 512 },
       { fps: 12, quality: 50, scale: 512 },
       { fps: 10, quality: 38, scale: 384 },
+      { fps: 8, quality: 28, scale: 384 },
     ];
 
     let resultBuf: Buffer | null = null;
@@ -304,7 +322,7 @@ export async function videoToAnimatedWebp(
           '-t',
           String(actualDuration),
           '-vf',
-          `fps=${cfg.fps},scale=${cfg.scale}:${cfg.scale}:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
+          `fps=${cfg.fps},scale=${cfg.scale}:${cfg.scale}:force_original_aspect_ratio=decrease,setsar=1,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
           '-vcodec',
           'libwebp',
           '-lossless',
@@ -319,7 +337,7 @@ export async function videoToAnimatedWebp(
           'default',
           '-an',
           '-vsync',
-          '0',
+          'cfr',
           outputPath,
         ],
         { timeout: 35_000 }
@@ -348,14 +366,71 @@ export async function videoToAnimatedWebp(
   }
 }
 
+async function encodeOpusFromPath(
+  sourcePath: string,
+  outputPath: string,
+  targetDuration: number,
+  maxBytes: number
+): Promise<Buffer> {
+  const bitrates = ['64k', '48k', '32k', '24k'];
+  let opusBuf: Buffer | null = null;
+
+  for (const br of bitrates) {
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-i',
+        sourcePath,
+        '-t',
+        String(targetDuration),
+        '-vn',
+        '-sn',
+        '-dn',
+        '-map',
+        '0:a:0',
+        '-c:a',
+        'libopus',
+        '-b:a',
+        br,
+        '-vbr',
+        'on',
+        '-compression_level',
+        '10',
+        '-ar',
+        '48000',
+        '-ac',
+        '1',
+        '-f',
+        'ogg',
+        outputPath,
+      ],
+      { timeout: 25_000 }
+    );
+
+    const candidate = fs.readFileSync(outputPath);
+    opusBuf = candidate;
+    if (candidate.length <= maxBytes) break;
+  }
+
+  if (!opusBuf || opusBuf.length === 0) {
+    throw new Error('FFmpeg menghasilkan buffer OGG/Opus kosong.');
+  }
+  return opusBuf;
+}
+
 export async function audioToOpus(
   inputBuffer: Buffer,
-  options: { maxDurationSeconds?: number; maxBytes?: number } = {}
+  options: { maxDurationSeconds?: number; maxBytes?: number; twoPass?: boolean } = {}
 ): Promise<ProcessedAudioResult> {
-  const maxDuration = Math.min(30, Math.max(1, options.maxDurationSeconds ?? Math.max(appConfig.defaultStickerDuration, 10)));
+  const maxDuration = Math.min(
+    30,
+    Math.max(1, options.maxDurationSeconds ?? appConfig.soundStickerAudioMaxSeconds)
+  );
   const maxBytes = options.maxBytes ?? 512 * 1024;
   const runId = crypto.randomBytes(6).toString('hex');
   const inputPath = resolveConfinedTempPath(`aud_in_${runId}.bin`);
+  const wavPath = resolveConfinedTempPath(`aud_mid_${runId}.wav`);
   const outputPath = resolveConfinedTempPath(`aud_out_${runId}.ogg`);
 
   try {
@@ -366,10 +441,23 @@ export async function audioToOpus(
     }
 
     const targetDuration = Math.min(maxDuration, probe.durationSeconds > 0 ? probe.durationSeconds : maxDuration);
-    const bitrates = ['64k', '48k', '32k'];
-
     let opusBuf: Buffer | null = null;
-    for (const br of bitrates) {
+    let verified: Awaited<ReturnType<typeof probeMediaStream>> | null = null;
+
+    if (!options.twoPass) {
+      try {
+        opusBuf = await encodeOpusFromPath(inputPath, outputPath, targetDuration, maxBytes);
+        verified = await probeMediaStream(outputPath);
+        if (verified.hasVideo || !verified.hasAudio || verified.audioCodec !== 'opus' || verified.durationSeconds <= 0) {
+          opusBuf = null;
+        }
+      } catch {
+        opusBuf = null;
+      }
+    }
+
+    // Two-pass fallback: extract uncompressed 48kHz mono PCM WAV first, then encode OGG/Opus
+    if (!opusBuf) {
       await execFileAsync(
         'ffmpeg',
         [
@@ -383,37 +471,25 @@ export async function audioToOpus(
           '-dn',
           '-map',
           '0:a:0',
-          '-acodec',
-          'libopus',
-          '-b:a',
-          br,
-          '-vbr',
-          'on',
-          '-compression_level',
-          '10',
           '-ar',
           '48000',
           '-ac',
           '1',
-          '-f',
-          'ogg',
-          outputPath,
+          '-c:a',
+          'pcm_s16le',
+          wavPath,
         ],
         { timeout: 25_000 }
       );
 
-      const candidate = fs.readFileSync(outputPath);
-      opusBuf = candidate;
-      if (candidate.length <= maxBytes) break;
+      opusBuf = await encodeOpusFromPath(wavPath, outputPath, targetDuration, maxBytes);
+      verified = await probeMediaStream(outputPath);
     }
 
-    if (!opusBuf) {
-      throw new Error('FFmpeg gagal mengonversi audio menjadi OGG/Opus.');
-    }
-
-    const verified = await probeMediaStream(outputPath);
-    if (verified.hasVideo || verified.audioCodec !== 'opus') {
-      throw new Error(`Validasi audio gagal: codec=${verified.audioCodec}, hasVideo=${verified.hasVideo}`);
+    if (!verified || verified.hasVideo || !verified.hasAudio || verified.audioCodec !== 'opus') {
+      throw new Error(
+        `Validasi audio gagal: codec=${verified?.audioCodec || 'unknown'}, hasVideo=${Boolean(verified?.hasVideo)}`
+      );
     }
 
     return {
@@ -425,6 +501,7 @@ export async function audioToOpus(
     };
   } finally {
     safeUnlink(inputPath);
+    safeUnlink(wavPath);
     safeUnlink(outputPath);
   }
 }

@@ -46,6 +46,10 @@ export function isStreamRestart515Log(obj: unknown, msg?: string): boolean {
     return true;
   }
 
+  if (typeof record.trace === 'string' && record.trace.includes('Stream Errored (restart required)')) {
+    return true;
+  }
+
   return false;
 }
 
@@ -95,6 +99,19 @@ export function createBaileysLogger(baseLogger: BaileysLoggerLike): BaileysLogge
       forward(baseLogger.debug, obj, msg);
     },
     info(obj: unknown, msg?: string) {
+      if (isStreamRestart515Log(obj, msg)) {
+        baseLogger.info(
+          { code: '515' },
+          'WhatsApp connection cycling for required stream restart (code 515)'
+        );
+        return;
+      }
+      if (msg === 'connection errored' && obj && typeof obj === 'object' && 'trace' in obj) {
+        const traceText = String((obj as Record<string, unknown>).trace || '');
+        const firstLine = traceText.split('\n')[0]?.replace(/^Error:\s*/i, '').trim() || 'socket_closed';
+        baseLogger.info({ reason: firstLine }, 'WhatsApp socket disconnected; connection handler managing recovery');
+        return;
+      }
       forward(baseLogger.info, obj, msg);
     },
     warn(obj: unknown, msg?: string) {

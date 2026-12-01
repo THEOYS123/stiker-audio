@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
-import { appConfig } from './src/server/config';
+import { appConfig, validateSoundStickerConfig } from './src/server/config';
 import { getDb, runRetentionCleanup } from './src/server/db/database';
 import { logger, sanitizeErrorMessage } from './src/server/logger';
 import { ensureInitialOwner } from './src/server/services/adminService';
@@ -11,12 +11,43 @@ import { getBotConfig } from './src/server/services/configService';
 import { createApiRouter } from './src/server/routes/api';
 import { whatsappManager } from './src/server/bot/connectionManager';
 import { handleIncomingMessages } from './src/server/bot/messageHandler';
+import { verifyNativeSoundStickerEngine } from './src/services/soundSticker/soundSticker.compatibility';
 
 async function bootstrapServer() {
   // Initialize SQLite database & initial configuration/owner
   getDb();
   ensureInitialOwner();
   const cfg = getBotConfig();
+
+  const soundCfgValidation = validateSoundStickerConfig(appConfig);
+  const nativeVerification = verifyNativeSoundStickerEngine();
+  if (!soundCfgValidation.valid || !nativeVerification.ok) {
+    logger.error(
+      {
+        configValid: soundCfgValidation.valid,
+        configErrors: soundCfgValidation.errors,
+        nativeEngineOk: nativeVerification.ok,
+        nativeErrors: nativeVerification.errors,
+        baileysVersion: nativeVerification.baileysVersion,
+      },
+      'Native Sound Sticker configuration or Baileys protobuf verification FAILED at startup'
+    );
+  } else {
+    logger.info(
+      {
+        baileysVersion: nativeVerification.baileysVersion,
+        field134: nativeVerification.nativeProtoField134,
+        stickerAudioField26: nativeVerification.stickerAudioField26,
+        normalizeUnwrapsField134: nativeVerification.normalizeUnwrapsField134,
+        relayMediaTypePatched: nativeVerification.relayMediaTypePatched,
+        reportingField134Patched: nativeVerification.reportingField134Patched,
+        roundTripVerified: nativeVerification.roundTripVerified,
+        soundStickersEnabled: cfg.soundStickersEnabled,
+        allowFallback: cfg.soundStickerAllowFallback,
+      },
+      'Native Sound Sticker Engine verified ready'
+    );
+  }
 
   // Periodic retention cleanup (once at boot + every 12h)
   runRetentionCleanup(cfg.retentionDays);

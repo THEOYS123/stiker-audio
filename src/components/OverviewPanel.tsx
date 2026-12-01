@@ -368,9 +368,37 @@ export const OverviewPanel: React.FC<OverviewPanelProps> = ({ token, overview, r
               </span>
             </div>
             <p className="text-xs text-slate-400 leading-relaxed">{overview.soundStickerCompatibility.notes}</p>
-            <div className="mt-2 text-xs text-slate-300">
-              Mode aktif:{' '}
-              <span className="font-mono text-emerald-400">
+            <div className="mt-2.5 grid grid-cols-3 gap-2 text-[11px] font-mono">
+              <div className="px-2 py-1 rounded bg-[#070B14] border border-slate-800 flex items-center justify-between">
+                <span className="text-slate-400">F134</span>
+                <span className={overview.soundStickerCompatibility.nativeProtoField134 ? 'text-emerald-400' : 'text-rose-400'}>
+                  {overview.soundStickerCompatibility.nativeProtoField134 ? 'OK' : 'NO'}
+                </span>
+              </div>
+              <div className="px-2 py-1 rounded bg-[#070B14] border border-slate-800 flex items-center justify-between">
+                <span className="text-slate-400">F26</span>
+                <span className={overview.soundStickerCompatibility.stickerAudioField26 ? 'text-emerald-400' : 'text-rose-400'}>
+                  {overview.soundStickerCompatibility.stickerAudioField26 ? 'OK' : 'NO'}
+                </span>
+              </div>
+              <div className="px-2 py-1 rounded bg-[#070B14] border border-slate-800 flex items-center justify-between">
+                <span className="text-slate-400">RT</span>
+                <span className={overview.soundStickerCompatibility.roundTripVerified ? 'text-emerald-400' : 'text-rose-400'}>
+                  {overview.soundStickerCompatibility.roundTripVerified ? 'OK' : 'NO'}
+                </span>
+              </div>
+            </div>
+            <div className="mt-2 text-xs text-slate-300 flex items-center justify-between">
+              <span>Mode aktif:</span>
+              <span
+                className={`font-mono ${
+                  overview.soundStickerCompatibility.activeMode === 'native_field_134'
+                    ? 'text-emerald-400'
+                    : overview.soundStickerCompatibility.activeMode === 'fallback_sticker_plus_audio'
+                      ? 'text-amber-400'
+                      : 'text-rose-400'
+                }`}
+              >
                 {overview.soundStickerCompatibility.activeMode}
               </span>
             </div>

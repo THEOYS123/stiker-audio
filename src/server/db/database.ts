@@ -149,7 +149,8 @@ function initializeSchema(db: Database.Database): void {
       info_text TEXT NOT NULL,
       language TEXT NOT NULL DEFAULT 'id',
       communication_style TEXT NOT NULL DEFAULT 'friendly',
-      sound_stickers_enabled INTEGER NOT NULL DEFAULT 0,
+      sound_stickers_enabled INTEGER NOT NULL DEFAULT 1,
+      sound_sticker_allow_fallback INTEGER NOT NULL DEFAULT 0,
       maintenance_mode INTEGER NOT NULL DEFAULT 0,
       retention_days INTEGER NOT NULL DEFAULT 14,
       updated_at TEXT NOT NULL
@@ -175,6 +176,14 @@ function initializeSchema(db: Database.Database): void {
       updated_at TEXT NOT NULL
     );
   `);
+
+  const botConfigCols = db.prepare('PRAGMA table_info(bot_config)').all() as Array<{ name: string }>;
+  if (!botConfigCols.some((c) => c.name === 'sound_sticker_allow_fallback')) {
+    db.exec('ALTER TABLE bot_config ADD COLUMN sound_sticker_allow_fallback INTEGER NOT NULL DEFAULT 0');
+    if (appConfig.soundStickersEnabled) {
+      db.exec('UPDATE bot_config SET sound_stickers_enabled = 1 WHERE id = 1');
+    }
+  }
 }
 
 export async function createDatabaseBackup(): Promise<{ filename: string; path: string; sizeBytes: number }> {

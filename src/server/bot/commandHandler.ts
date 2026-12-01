@@ -37,7 +37,7 @@ import {
 } from '../services/userService';
 import { ALL_PERMISSIONS, type Permission, type UserRecord } from '../../shared/types';
 import { whatsappManager } from './connectionManager';
-import { inspectSoundStickerSupport } from './soundStickerAdapter';
+import { getSoundStickerCompatibility } from '../../services/soundSticker/soundSticker.service';
 
 async function reply(sock: WASocket, chatJid: string, text: string, quoted?: WAMessage): Promise<WAMessage | undefined> {
   return sock.sendMessage(chatJid, { text }, { quoted });
@@ -82,11 +82,13 @@ export async function handleBotCommand(params: {
     }
 
     case '!sound': {
-      const compat = inspectSoundStickerSupport(cfg.soundStickersEnabled);
+      const compat = getSoundStickerCompatibility(cfg.soundStickersEnabled, cfg.soundStickerAllowFallback);
       const modeNote =
-        compat.activeMode === 'experimental_field_134'
-          ? 'Mode Sound Sticker eksperimental aktif.'
-          : 'Saat ini mode fallback aktif (stiker animasi + audio Opus terpisah jika perangkat/versi belum mendukung native sound sticker).';
+        compat.activeMode === 'native_field_134'
+          ? 'Mode Native Sound Sticker aktif (1 pesan stiker animasi + audio OGG/Opus tertanam).'
+          : compat.activeMode === 'fallback_sticker_plus_audio'
+            ? 'Mode fallback manual diaktifkan admin (stiker + audio terpisah).'
+            : compat.notes;
       const text =
         `*Panduan Membuat Sound Sticker*\n\n` +
         `• *Link TikTok*: Kirim link TikTok publik → bot otomatis mengambil video dan audio.\n` +
@@ -113,10 +115,18 @@ export async function handleBotCommand(params: {
     case '!status': {
       const waStatus = whatsappManager.getStatus(false);
       const mediaCaps = await probeMediaCapabilities();
-      const compat = inspectSoundStickerSupport(cfg.soundStickersEnabled);
+      const compat = getSoundStickerCompatibility(cfg.soundStickersEnabled, cfg.soundStickerAllowFallback);
       const uptime = whatsappManager.getUptimeSeconds();
       const mins = Math.floor(uptime / 60);
       const secs = uptime % 60;
+      const soundLabel =
+        compat.activeMode === 'native_field_134'
+          ? 'Native Field 134 Siap (Single Message)'
+          : compat.activeMode === 'fallback_sticker_plus_audio'
+            ? 'Fallback Manual Aktif'
+            : compat.activeMode === 'disabled'
+              ? 'Dinonaktifkan'
+              : 'Tidak Kompatibel';
       const text =
         `*STATUS ${cfg.botName}*\n\n` +
         `• WhatsApp: ${waStatus.connectionState.toUpperCase()}\n` +
@@ -124,7 +134,7 @@ export async function handleBotCommand(params: {
         `• Media Engine: ${mediaCaps.ffmpegAvailable && mediaCaps.libopus ? 'Siap (FFmpeg + Opus + Sharp)' : 'Terbatas'}\n` +
         `• Uptime: ${mins}m ${secs}s\n` +
         `• Proses Aktif: ${sessionManager.getProcessingCount()}\n` +
-        `• Sound Sticker: ${cfg.soundStickersEnabled ? 'Diaktifkan (Adapter + Fallback)' : 'Mode Fallback Aman'}\n` +
+        `• Sound Sticker: ${soundLabel}\n` +
         `• Versi: v${appConfig.appVersion} (Baileys ${compat.baileysVersion})`;
       await reply(sock, chatJid, text, msg);
       return true;
@@ -457,7 +467,7 @@ export async function handleBotCommand(params: {
       await reply(
         sock,
         chatJid,
-        `*Konfigurasi Bot*\n• Nama: ${cfg.botName}\n• Bahasa: ${cfg.language}\n• Gaya: ${cfg.communicationStyle}\n• Sound Stickers: ${cfg.soundStickersEnabled ? 'ON' : 'OFF'}\n• Maintenance: ${cfg.maintenanceMode ? 'ON' : 'OFF'}\n• Retensi: ${cfg.retentionDays} hari\n• Footer: ${cfg.footer}`,
+        `*Konfigurasi Bot*\n• Nama: ${cfg.botName}\n• Bahasa: ${cfg.language}\n• Gaya: ${cfg.communicationStyle}\n• Sound Stickers Native: ${cfg.soundStickersEnabled ? 'ON' : 'OFF'}\n• Fallback Manual: ${cfg.soundStickerAllowFallback ? 'ON' : 'OFF (Strict Native)'}\n• Maintenance: ${cfg.maintenanceMode ? 'ON' : 'OFF'}\n• Retensi: ${cfg.retentionDays} hari\n• Footer: ${cfg.footer}`,
         msg
       );
       return true;

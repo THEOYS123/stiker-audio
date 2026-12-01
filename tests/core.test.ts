@@ -45,10 +45,30 @@ const {
   videoToAnimatedWebp,
 } = await import('../src/server/media/mediaProcessor');
 const {
-  decodeExperimentalField134Wrapper,
-  encodeExperimentalField134Wrapper,
   inspectSoundStickerSupport,
-} = await import('../src/server/bot/soundStickerAdapter');
+  verifyNativeSoundStickerEngine,
+} = await import('../src/services/soundSticker/soundSticker.compatibility');
+const {
+  buildNativeSoundStickerMessage,
+  decodeSoundStickerProtobuf,
+  encodeSoundStickerProtobuf,
+  extractSoundStickerParts,
+  wrapSoundStickerInDeviceSentMessage,
+} = await import('../src/services/soundSticker/soundSticker.protobuf');
+const {
+  SoundStickerEngineError,
+  validateOpusAudioBuffer,
+  validateUploadedSoundStickerMedia,
+  validateWebpStickerBuffer,
+} = await import('../src/services/soundSticker/soundSticker.validator');
+const { encodeSoundStickerAssets } = await import('../src/services/soundSticker/soundSticker.encoder');
+const { sendNativeSoundSticker } = await import('../src/services/soundSticker/soundSticker.sender');
+const { processAndSendSoundSticker, USER_NATIVE_FAILURE_MESSAGE } = await import(
+  '../src/services/soundSticker/soundSticker.service'
+);
+const { getStickerJobById } = await import('../src/server/services/userService');
+const { listBugReports } = await import('../src/server/services/bugReportService');
+const { generateWAMessageFromContent, getContentType, normalizeMessageContent } = await import('@whiskeysockets/baileys');
 const {
   classifyDisconnectAction,
   createBaileysLogger,
@@ -212,37 +232,89 @@ test('Session manager correlates quoted reply IDs and cleans up', () => {
   sessionManager.clear('628555@s.whatsapp.net', '628555@s.whatsapp.net');
 });
 
-test('Sound Sticker experimental Field 134 protobuf encoder round-trips cleanly', () => {
-  const compat = inspectSoundStickerSupport(false);
-  assert.equal(compat.baileysVersion, '7.0.0');
-  assert.equal(compat.nativeProtoField134, false);
-  assert.equal(compat.experimentalWireEncoderReady, true);
+test('Native Sound Sticker Baileys Field 134 & StickerMessage Field 24/25/26 protobuf round-trips cleanly', () => {
+  const verification = verifyNativeSoundStickerEngine();
+  assert.equal(verification.ok, true, `Engine errors: ${verification.errors.join(', ')}`);
+  assert.equal(verification.baileysVersion, '7.0.0');
+  assert.equal(verification.nativeProtoField134, true);
+  assert.equal(verification.stickerAudioField26, true);
+  assert.equal(verification.stickerFlagsField24, true);
+  assert.equal(verification.stickerEmojiField25, true);
+  assert.equal(verification.normalizeUnwrapsField134, true);
+  assert.equal(verification.relayMediaTypePatched, true);
+  assert.equal(verification.reportingField134Patched, true);
+  assert.equal(verification.roundTripVerified, true);
 
-  const wire = encodeExperimentalField134Wrapper(
-    {
-      url: 'https://mmg.whatsapp.net/v/sticker.enc',
+  const compat = inspectSoundStickerSupport(true, false);
+  assert.equal(compat.activeMode, 'native_field_134');
+  assert.equal(compat.allowFallback, false);
+  assert.equal(compat.nativeOnly, true);
+  assert.equal(compat.configValid, true);
+
+  const payload = buildNativeSoundStickerMessage({
+    stickerMessage: {
+      url: 'https://mmg.whatsapp.net/o1/v/sticker.enc',
+      directPath: '/o1/v/sticker.enc',
+      mediaKey: Buffer.alloc(32, 1),
+      fileSha256: Buffer.alloc(32, 2),
+      fileEncSha256: Buffer.alloc(32, 3),
+      fileLength: 24576,
       mimetype: 'image/webp',
       width: 512,
       height: 512,
       isAnimated: true,
     },
-    {
-      url: 'https://mmg.whatsapp.net/v/audio.enc',
+    audioMessage: {
+      url: 'https://mmg.whatsapp.net/o1/v/audio.enc',
+      directPath: '/o1/v/audio.enc',
+      mediaKey: Buffer.alloc(32, 4),
+      fileSha256: Buffer.alloc(32, 5),
+      fileEncSha256: Buffer.alloc(32, 6),
+      fileLength: 8192,
       mimetype: 'audio/ogg; codecs=opus',
       seconds: 4,
       ptt: false,
-    }
-  );
+    },
+    soundStickerFlags: 0,
+    emoji: '🎵',
+  });
 
-  const decoded = decodeExperimentalField134Wrapper(wire);
-  assert.equal(decoded.fieldNumber, 134);
-  assert.equal(decoded.stickerMessage?.mimetype, 'image/webp');
-  assert.equal(decoded.stickerMessage?.isAnimated, true);
-  assert.equal(decoded.audioMessage?.mimetype, 'audio/ogg; codecs=opus');
-  assert.equal(decoded.audioMessage?.seconds, 4);
+  const wire = encodeSoundStickerProtobuf(payload);
+  assert.ok(wire.length > 0);
+  const decoded = decodeSoundStickerProtobuf(wire);
+  assert.equal(getContentType(decoded), 'soundStickerMessage');
+
+  const normalized = normalizeMessageContent(decoded);
+  assert.equal(normalized ? getContentType(normalized) : undefined, 'stickerMessage');
+
+  const parts = extractSoundStickerParts(decoded);
+  assert.equal(parts.isNativeSoundSticker, true);
+  assert.equal(parts.outerField134Present, true);
+  assert.equal(parts.soundStickerFlags, 0);
+  assert.equal(parts.emoji, '🎵');
+  assert.equal(parts.stickerMessage?.mimetype, 'image/webp');
+  assert.equal(parts.stickerMessage?.isAnimated, true);
+  assert.equal(parts.audioMessage?.mimetype, 'audio/ogg; codecs=opus');
+  assert.equal(parts.audioMessage?.ptt, false);
+  assert.equal(Number(parts.audioMessage?.seconds), 4);
+
+  // Verify DeviceSentMessage wrapping preserves Field 134 + embedded audioMessage
+  const deviceWrapped = wrapSoundStickerInDeviceSentMessage(decoded, '628999999999@s.whatsapp.net');
+  const deviceWire = encodeSoundStickerProtobuf(deviceWrapped);
+  const deviceDecoded = decodeSoundStickerProtobuf(deviceWire);
+  const innerAfterDevice = deviceDecoded.deviceSentMessage?.message;
+  const innerParts = extractSoundStickerParts(innerAfterDevice);
+  assert.equal(innerParts.isNativeSoundSticker, true);
+  assert.equal(innerParts.audioMessage?.mimetype, 'audio/ogg; codecs=opus');
+
+  // Verify generateWAMessageFromContent preserves quoted contextInfo and outer field 134
+  const waMsg = generateWAMessageFromContent('628999999999@s.whatsapp.net', payload, {
+    userJid: '628111111111@s.whatsapp.net',
+  });
+  assert.ok(waMsg.message?.soundStickerMessage?.message?.stickerMessage?.audioMessage);
 });
 
-test('Media Engine converts real PNG -> 512x512 WebP, real MP4 -> Animated WebP, and audio -> OGG/Opus', async () => {
+test('Media Engine converts real PNG -> 512x512 WebP, real MP4 -> Animated WebP + OGG/Opus (1-pass & 2-pass), and image+audio sync', async () => {
   const caps = await probeMediaCapabilities();
   assert.equal(caps.ffmpegAvailable, true);
   assert.equal(caps.libwebpAnim, true);
@@ -271,11 +343,11 @@ test('Media Engine converts real PNG -> 512x512 WebP, real MP4 -> Animated WebP,
     '-f',
     'lavfi',
     '-i',
-    'color=c=cyan:s=320x240:d=1.5',
+    'color=c=cyan:s=320x240:d=2.0',
     '-f',
     'lavfi',
     '-i',
-    'sine=frequency=440:duration=1.5',
+    'sine=frequency=440:duration=2.0',
     '-c:v',
     'libx264',
     '-c:a',
@@ -286,16 +358,40 @@ test('Media Engine converts real PNG -> 512x512 WebP, real MP4 -> Animated WebP,
   const mp4Buf = fs.readFileSync(synthMp4);
   const animRes = await videoToAnimatedWebp(mp4Buf, { durationSeconds: 2 });
   assert.equal(animRes.hasOriginalAudio, true);
-  assert.equal(animRes.webpBuffer.toString('ascii', 0, 4), 'RIFF');
-  assert.equal(animRes.webpBuffer.toString('ascii', 8, 12), 'WEBP');
+  const webpCheck = await validateWebpStickerBuffer(animRes.webpBuffer, { requireAnimated: true });
+  assert.equal(webpCheck.width, 512);
+  assert.equal(webpCheck.height, 512);
+  assert.equal(webpCheck.isAnimated, true);
+  assert.equal(webpCheck.hasExif, true);
 
-  const opusRes = await audioToOpus(mp4Buf, { maxDurationSeconds: 2 });
-  assert.equal(opusRes.mimetype, 'audio/ogg; codecs=opus');
-  assert.equal(opusRes.codec, 'opus');
-  assert.equal(opusRes.opusBuffer.toString('ascii', 0, 4), 'OggS');
+  // Two-pass WAV -> Opus verification
+  const opusTwoPass = await audioToOpus(mp4Buf, { maxDurationSeconds: 2, twoPass: true });
+  assert.equal(opusTwoPass.mimetype, 'audio/ogg; codecs=opus');
+  const opusCheck = await validateOpusAudioBuffer(opusTwoPass.opusBuffer, { maxSeconds: 2 });
+  assert.equal(opusCheck.codec, 'opus');
+  assert.ok(opusCheck.durationSeconds > 0);
+
+  // Unified encoder for video & image_audio
+  const encodedVideo = await encodeSoundStickerAssets({
+    inputType: 'video',
+    mediaBuffer: mp4Buf,
+    packName: 'SoundPack',
+  });
+  assert.ok(encodedVideo.webpSizeBytes <= 1_000_000);
+  assert.equal(encodedVideo.audioMimetype, 'audio/ogg; codecs=opus');
+
+  const encodedImgAudio = await encodeSoundStickerAssets({
+    inputType: 'image_audio',
+    mediaBuffer: pngBuf,
+    audioBuffer: opusTwoPass.opusBuffer,
+    packName: 'SoundPack',
+  });
+  const imgWebpCheck = await validateWebpStickerBuffer(encodedImgAudio.webpBuffer, { requireAnimated: true });
+  assert.equal(imgWebpCheck.isAnimated, true);
+  assert.equal(encodedImgAudio.opusBuffer.toString('ascii', 0, 4), 'OggS');
 
   const opusCheckFile = path.join(testRoot, 'verify.ogg');
-  fs.writeFileSync(opusCheckFile, opusRes.opusBuffer);
+  fs.writeFileSync(opusCheckFile, encodedVideo.opusBuffer);
   const probedOpus = await probeMediaStream(opusCheckFile);
   assert.equal(probedOpus.hasVideo, false);
   assert.equal(probedOpus.hasAudio, true);
@@ -306,9 +402,159 @@ test('Media Engine converts real PNG -> 512x512 WebP, real MP4 -> Animated WebP,
   assert.equal(leftovers.length, 0);
 });
 
+test('sendNativeSoundSticker relays ONE Field-134 message and fails strictly without fallback when relay breaks', async () => {
+  // Generate valid animated WebP + Opus buffers
+  const synthMp4 = path.join(testRoot, 'sender-test.mp4');
+  await execFileAsync('ffmpeg', [
+    '-y',
+    '-f',
+    'lavfi',
+    '-i',
+    'color=c=magenta:s=240x240:d=1.5',
+    '-f',
+    'lavfi',
+    '-i',
+    'sine=frequency=520:duration=1.5',
+    '-c:v',
+    'libx264',
+    '-c:a',
+    'aac',
+    synthMp4,
+  ]);
+  const mp4Buf = fs.readFileSync(synthMp4);
+  const encoded = await encodeSoundStickerAssets({
+    inputType: 'video',
+    mediaBuffer: mp4Buf,
+    packName: 'SenderTest',
+  });
+
+  const uploadCalls: Array<{ mediaType: string }> = [];
+  const relayCalls: Array<{ jid: string; message: Record<string, unknown> }> = [];
+  const sendMessageCalls: Array<{ jid: string; content: unknown }> = [];
+
+  const mockSock = {
+    user: { id: '628111111111@s.whatsapp.net' },
+    async waUploadToServer(_filePath: string, opts: { mediaType: string }) {
+      uploadCalls.push({ mediaType: opts.mediaType });
+      return {
+        mediaUrl: `https://mmg.whatsapp.net/o1/v/${opts.mediaType}.enc`,
+        directPath: `/o1/v/${opts.mediaType}.enc`,
+        meta_hmac: undefined,
+      };
+    },
+    async relayMessage(jid: string, message: Record<string, unknown>) {
+      relayCalls.push({ jid, message });
+      return 'RELAY-ID-1';
+    },
+    async sendMessage(jid: string, content: unknown) {
+      sendMessageCalls.push({ jid, content });
+      return { key: { id: 'TEXT-ID-1' } };
+    },
+  } as unknown as import('@whiskeysockets/baileys').WASocket;
+
+  const result = await sendNativeSoundSticker({
+    sock: mockSock,
+    jid: '628333333301@s.whatsapp.net',
+    webpBuffer: encoded.webpBuffer,
+    opusBuffer: encoded.opusBuffer,
+    durationSeconds: encoded.durationSeconds,
+    allowFallback: false,
+    nativeOnly: true,
+  });
+
+  assert.equal(result.deliveredMode, 'native_field_134');
+  assert.equal(uploadCalls.length, 2);
+  assert.equal(uploadCalls[0].mediaType, 'sticker');
+  assert.equal(uploadCalls[1].mediaType, 'audio');
+  // CRITICAL: Exactly ONE relayMessage call and ZERO separate sendMessage calls
+  assert.equal(relayCalls.length, 1);
+  assert.equal(sendMessageCalls.length, 0);
+
+  const relayedParts = extractSoundStickerParts(relayCalls[0].message);
+  assert.equal(relayedParts.isNativeSoundSticker, true);
+  assert.equal(relayedParts.audioMessage?.mimetype, 'audio/ogg; codecs=opus');
+  assert.equal(relayedParts.audioMessage?.ptt, false);
+  validateUploadedSoundStickerMedia(relayedParts.stickerMessage, relayedParts.audioMessage);
+
+  // Failure path: relay throws -> strict no-fallback MUST NOT call sendMessage(sticker)
+  const failingSock = {
+    ...mockSock,
+    async relayMessage() {
+      throw new Error('simulated wire failure');
+    },
+  } as unknown as import('@whiskeysockets/baileys').WASocket;
+
+  await assert.rejects(
+    () =>
+      sendNativeSoundSticker({
+        sock: failingSock,
+        jid: '628333333301@s.whatsapp.net',
+        webpBuffer: encoded.webpBuffer,
+        opusBuffer: encoded.opusBuffer,
+        durationSeconds: encoded.durationSeconds,
+        allowFallback: false,
+        nativeOnly: true,
+      }),
+    (err: unknown) => err instanceof SoundStickerEngineError
+  );
+  assert.equal(sendMessageCalls.length, 0);
+
+  // Full service failure integration: marks job FAILED, records bug report, sends user failure notice ONLY (no plain sticker)
+  const { user: u1 } = upsertUserInteraction({
+    jid: '628333333301@s.whatsapp.net',
+    incrementUsage: false,
+  });
+  const failJob = createStickerJob({
+    userId: u1.id,
+    inputType: 'video',
+    sourceType: 'whatsapp_video',
+    outputType: 'sound_sticker',
+    soundEnabled: true,
+  });
+
+  const serviceMessages: Array<{ content: { text?: string; sticker?: unknown } }> = [];
+  const serviceFailSock = {
+    ...failingSock,
+    async sendMessage(_jid: string, content: { text?: string; sticker?: unknown }) {
+      serviceMessages.push({ content });
+      return { key: { id: 'ERR-MSG-1' } };
+    },
+  } as unknown as import('@whiskeysockets/baileys').WASocket;
+
+  const ok = await processAndSendSoundSticker({
+    sock: serviceFailSock,
+    chatJid: '628333333301@s.whatsapp.net',
+    senderJid: '628333333301@s.whatsapp.net',
+    userId: u1.id,
+    job: failJob,
+    startedAt: Date.now(),
+    inputType: 'video',
+    mediaBuffer: mp4Buf,
+    botName: 'STICKER SOUND BOT',
+    soundStickersEnabled: true,
+    allowFallback: false,
+  });
+
+  assert.equal(ok, false);
+  const storedJob = getStickerJobById(failJob.jobId);
+  assert.equal(storedJob?.status, 'FAILED');
+  assert.equal(serviceMessages.length, 1);
+  assert.equal(serviceMessages[0].content.text, USER_NATIVE_FAILURE_MESSAGE);
+  assert.equal(serviceMessages[0].content.sticker, undefined);
+  const bugReports = listBugReports({ userId: u1.id, limit: 10 });
+  assert.ok(bugReports.some((b) => b.relatedJobId === failJob.jobId));
+});
+
 test('Baileys 515 stream restart handling downgrades expected 515 log noise and triggers clean restart action', () => {
   assert.equal(
     isStreamRestart515Log({ fullErrorNode: { tag: 'stream:error', attrs: { code: '515' } } }, 'stream errored out'),
+    true
+  );
+  assert.equal(
+    isStreamRestart515Log(
+      { trace: 'Error: Stream Errored (restart required)\n    at WebSocketClient.<anonymous>' },
+      'connection errored'
+    ),
     true
   );
   assert.equal(
@@ -321,26 +567,26 @@ test('Baileys 515 stream restart handling downgrades expected 515 log noise and 
   assert.equal(classifyDisconnectAction(515, true), 'intentional_stop');
   assert.equal(classifyDisconnectAction(428, false), 'reconnect');
 
-  const events: Array<{ level: string; msg?: string }> = [];
+  const events: Array<{ level: string; obj: unknown; msg?: string }> = [];
   const fakeBase = {
     level: 'info',
     child() {
       return fakeBase;
     },
-    trace(_o: unknown, msg?: string) {
-      events.push({ level: 'trace', msg });
+    trace(o: unknown, msg?: string) {
+      events.push({ level: 'trace', obj: o, msg });
     },
-    debug(_o: unknown, msg?: string) {
-      events.push({ level: 'debug', msg });
+    debug(o: unknown, msg?: string) {
+      events.push({ level: 'debug', obj: o, msg });
     },
-    info(_o: unknown, msg?: string) {
-      events.push({ level: 'info', msg });
+    info(o: unknown, msg?: string) {
+      events.push({ level: 'info', obj: o, msg });
     },
-    warn(_o: unknown, msg?: string) {
-      events.push({ level: 'warn', msg });
+    warn(o: unknown, msg?: string) {
+      events.push({ level: 'warn', obj: o, msg });
     },
-    error(_o: unknown, msg?: string) {
-      events.push({ level: 'error', msg });
+    error(o: unknown, msg?: string) {
+      events.push({ level: 'error', obj: o, msg });
     },
   };
 
@@ -349,10 +595,23 @@ test('Baileys 515 stream restart handling downgrades expected 515 log noise and 
     { fullErrorNode: { tag: 'stream:error', attrs: { code: '515' } } },
     'stream errored out'
   );
+  adaptedChild.info(
+    { trace: 'Error: Stream Errored (restart required)\n    at WebSocketClient.<anonymous>' },
+    'connection errored'
+  );
+  adaptedChild.info(
+    { trace: 'Error: Connection Terminated\n    at WebSocketClient.<anonymous>' },
+    'connection errored'
+  );
   adaptedChild.error({ err: 'boom' }, 'real socket failure');
 
-  assert.equal(events.length, 2);
+  assert.equal(events.length, 4);
   assert.equal(events[0].level, 'info');
-  assert.equal(events[1].level, 'error');
-  assert.equal(events[1].msg, 'real socket failure');
+  assert.equal(events[1].level, 'info');
+  assert.equal(events[1].msg, 'WhatsApp connection cycling for required stream restart (code 515)');
+  assert.equal((events[1].obj as Record<string, unknown>).trace, undefined);
+  assert.equal(events[2].level, 'info');
+  assert.equal((events[2].obj as Record<string, unknown>).trace, undefined);
+  assert.equal(events[3].level, 'error');
+  assert.equal(events[3].msg, 'real socket failure');
 });

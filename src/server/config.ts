@@ -25,6 +25,14 @@ function parsePositiveInt(value: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function parseBoolEnv(value: string | undefined, fallback: boolean): boolean {
+  if (value === undefined || value.trim() === '') return fallback;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1' || normalized === 'yes') return true;
+  if (normalized === 'false' || normalized === '0' || normalized === 'no') return false;
+  return fallback;
+}
+
 export interface AppConfig {
   port: number;
   nodeEnv: string;
@@ -39,6 +47,11 @@ export interface AppConfig {
   tempDir: string;
   stickerPreviewDir: string;
   soundStickersEnabled: boolean;
+  soundStickerNativeOnly: boolean;
+  soundStickerAllowFallback: boolean;
+  soundStickerAudioMimetype: string;
+  soundStickerAudioMaxSeconds: number;
+  soundStickerWebpMaxBytes: number;
   maxVideoSizeMb: number;
   maxImageSizeMb: number;
   maxAudioSizeMb: number;
@@ -66,7 +79,12 @@ export const appConfig: AppConfig = {
   authDir,
   tempDir,
   stickerPreviewDir,
-  soundStickersEnabled: process.env.SOUND_STICKERS_ENABLED === 'true',
+  soundStickersEnabled: parseBoolEnv(process.env.SOUND_STICKERS_ENABLED, true),
+  soundStickerNativeOnly: parseBoolEnv(process.env.SOUND_STICKER_NATIVE_ONLY, true),
+  soundStickerAllowFallback: parseBoolEnv(process.env.SOUND_STICKER_ALLOW_FALLBACK, false),
+  soundStickerAudioMimetype: (process.env.SOUND_STICKER_AUDIO_MIMETYPE || 'audio/ogg; codecs=opus').trim(),
+  soundStickerAudioMaxSeconds: parsePositiveInt(process.env.SOUND_STICKER_AUDIO_MAX_SECONDS, 10),
+  soundStickerWebpMaxBytes: parsePositiveInt(process.env.SOUND_STICKER_WEBP_MAX_BYTES, 1_000_000),
   maxVideoSizeMb: parsePositiveInt(process.env.MAX_VIDEO_SIZE_MB, 50),
   maxImageSizeMb: parsePositiveInt(process.env.MAX_IMAGE_SIZE_MB, 15),
   maxAudioSizeMb: parsePositiveInt(process.env.MAX_AUDIO_SIZE_MB, 15),
@@ -75,3 +93,26 @@ export const appConfig: AppConfig = {
   retentionDays: parsePositiveInt(process.env.RETENTION_DAYS, 14),
   downloadTimeoutMs: parsePositiveInt(process.env.DOWNLOAD_TIMEOUT_MS, 25000),
 };
+
+export function validateSoundStickerConfig(cfg: AppConfig = appConfig): { valid: boolean; errors: string[] } {
+  const errors: string[] = [];
+
+  const mime = cfg.soundStickerAudioMimetype.toLowerCase();
+  if (!mime.includes('audio/ogg') || !mime.includes('opus')) {
+    errors.push(`SOUND_STICKER_AUDIO_MIMETYPE tidak valid (${cfg.soundStickerAudioMimetype}); harus audio/ogg; codecs=opus.`);
+  }
+  if (cfg.soundStickerAudioMaxSeconds < 1 || cfg.soundStickerAudioMaxSeconds > 30) {
+    errors.push(`SOUND_STICKER_AUDIO_MAX_SECONDS harus antara 1 dan 30 (saat ini ${cfg.soundStickerAudioMaxSeconds}).`);
+  }
+  if (cfg.soundStickerWebpMaxBytes < 50_000 || cfg.soundStickerWebpMaxBytes > 5_000_000) {
+    errors.push(`SOUND_STICKER_WEBP_MAX_BYTES harus antara 50000 dan 5000000 (saat ini ${cfg.soundStickerWebpMaxBytes}).`);
+  }
+  if (cfg.soundStickerNativeOnly && cfg.soundStickerAllowFallback) {
+    errors.push('SOUND_STICKER_NATIVE_ONLY=true bertentangan dengan SOUND_STICKER_ALLOW_FALLBACK=true.');
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+  };
+}

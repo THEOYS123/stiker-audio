@@ -243,23 +243,38 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ token, onConfigUpd
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
-          <label className="flex items-center justify-between p-3.5 rounded-lg bg-[#070B14] border border-slate-800 cursor-pointer">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2">
+          <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg bg-[#070B14] border border-slate-800 cursor-pointer">
             <div>
-              <div className="text-xs font-medium text-white">Sound Sticker Experimental Adapter</div>
+              <div className="text-xs font-medium text-white">Sound Sticker Native (Field 134)</div>
               <div className="text-[11px] text-slate-400 mt-0.5">
-                Aktifkan percobaan wrapper Sound Sticker sebelum fallback otomatis ke stiker + audio.
+                Kirim video/audio sebagai 1 pesan Sound Sticker native (animated WebP + audio Opus tertanam).
               </div>
             </div>
             <input
               type="checkbox"
               checked={config.soundStickersEnabled}
               onChange={(e) => setConfig({ ...config, soundStickersEnabled: e.target.checked })}
-              className="w-4 h-4 rounded border-slate-600 text-emerald-500"
+              className="w-4 h-4 rounded border-slate-600 text-emerald-500 shrink-0"
             />
           </label>
 
-          <label className="flex items-center justify-between p-3.5 rounded-lg bg-[#070B14] border border-slate-800 cursor-pointer">
+          <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg bg-[#070B14] border border-slate-800 cursor-pointer">
+            <div>
+              <div className="text-xs font-medium text-white">Izinkan Fallback Manual</div>
+              <div className="text-[11px] text-slate-400 mt-0.5">
+                Default OFF. Hanya aktifkan jika ingin mengirim stiker + audio terpisah saat mode native gagal.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={config.soundStickerAllowFallback}
+              onChange={(e) => setConfig({ ...config, soundStickerAllowFallback: e.target.checked })}
+              className="w-4 h-4 rounded border-slate-600 text-amber-500 shrink-0"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg bg-[#070B14] border border-slate-800 cursor-pointer">
             <div>
               <div className="text-xs font-medium text-white">Mode Pemeliharaan (Maintenance)</div>
               <div className="text-[11px] text-slate-400 mt-0.5">
@@ -270,7 +285,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ token, onConfigUpd
               type="checkbox"
               checked={config.maintenanceMode}
               onChange={(e) => setConfig({ ...config, maintenanceMode: e.target.checked })}
-              className="w-4 h-4 rounded border-slate-600 text-emerald-500"
+              className="w-4 h-4 rounded border-slate-600 text-emerald-500 shrink-0"
             />
           </label>
         </div>

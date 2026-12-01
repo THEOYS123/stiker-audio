@@ -47,6 +47,7 @@ function getDefaultBotConfig(): BotConfig {
     language: 'id',
     communicationStyle: 'friendly',
     soundStickersEnabled: appConfig.soundStickersEnabled,
+    soundStickerAllowFallback: appConfig.soundStickerAllowFallback,
     maintenanceMode: false,
     retentionDays: appConfig.retentionDays,
     updatedAt: new Date().toISOString(),
@@ -64,6 +65,7 @@ function mapRowToConfig(row: Record<string, unknown>): BotConfig {
     language: row.language === 'en' ? 'en' : 'id',
     communicationStyle: row.communication_style === 'formal' ? 'formal' : 'friendly',
     soundStickersEnabled: Boolean(row.sound_stickers_enabled),
+    soundStickerAllowFallback: Boolean(row.sound_sticker_allow_fallback),
     maintenanceMode: Boolean(row.maintenance_mode),
     retentionDays: Number(row.retention_days) || appConfig.retentionDays,
     updatedAt: String(row.updated_at),
@@ -79,8 +81,8 @@ export function getBotConfig(): BotConfig {
       INSERT INTO bot_config (
         id, bot_name, welcome_title, welcome_message, description, footer,
         info_text, language, communication_style, sound_stickers_enabled,
-        maintenance_mode, retention_days, updated_at
-      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        sound_sticker_allow_fallback, maintenance_mode, retention_days, updated_at
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       def.botName,
       def.welcomeTitle,
@@ -91,6 +93,7 @@ export function getBotConfig(): BotConfig {
       def.language,
       def.communicationStyle,
       def.soundStickersEnabled ? 1 : 0,
+      def.soundStickerAllowFallback ? 1 : 0,
       def.maintenanceMode ? 1 : 0,
       def.retentionDays,
       def.updatedAt
@@ -118,6 +121,10 @@ export function updateBotConfig(patch: Partial<Omit<BotConfig, 'updatedAt'>>): B
       typeof patch.soundStickersEnabled === 'boolean'
         ? patch.soundStickersEnabled
         : current.soundStickersEnabled,
+    soundStickerAllowFallback:
+      typeof patch.soundStickerAllowFallback === 'boolean'
+        ? patch.soundStickerAllowFallback
+        : current.soundStickerAllowFallback,
     maintenanceMode:
       typeof patch.maintenanceMode === 'boolean' ? patch.maintenanceMode : current.maintenanceMode,
     retentionDays:
@@ -139,6 +146,7 @@ export function updateBotConfig(patch: Partial<Omit<BotConfig, 'updatedAt'>>): B
       language = ?,
       communication_style = ?,
       sound_stickers_enabled = ?,
+      sound_sticker_allow_fallback = ?,
       maintenance_mode = ?,
       retention_days = ?,
       updated_at = ?
@@ -153,6 +161,7 @@ export function updateBotConfig(patch: Partial<Omit<BotConfig, 'updatedAt'>>): B
     next.language,
     next.communicationStyle,
     next.soundStickersEnabled ? 1 : 0,
+    next.soundStickerAllowFallback ? 1 : 0,
     next.maintenanceMode ? 1 : 0,
     next.retentionDays,
     next.updatedAt

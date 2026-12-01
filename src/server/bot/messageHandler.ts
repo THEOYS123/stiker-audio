@@ -9,8 +9,6 @@ import {
 import { appConfig } from '../config';
 import { logger, sanitizeErrorMessage } from '../logger';
 import {
-  audioToOpus,
-  imageToAnimatedWebp,
   imageToWebpSticker,
   probeMediaStream,
   saveStickerPreview,
@@ -29,8 +27,8 @@ import {
   markWelcomeSent,
   upsertUserInteraction,
 } from '../services/userService';
+import { processAndSendSoundSticker } from '../../services/soundSticker/soundSticker.service';
 import { handleBotCommand } from './commandHandler';
-import { sendStickerOrSoundSticker } from './soundStickerAdapter';
 
 function extractTextFromMessage(msg: WAMessage): string {
   const content = extractMessageContent(msg.message);
@@ -203,6 +201,7 @@ export async function handleIncomingMessages(sock: WASocket, messages: WAMessage
               sessionMediaPath: activeSession.mediaPath!,
               sessionStage: activeSession.stage,
               soundStickersEnabled: cfg.soundStickersEnabled,
+              allowFallback: cfg.soundStickerAllowFallback,
               language: cfg.language,
               botName: cfg.botName,
             });
@@ -222,6 +221,7 @@ export async function handleIncomingMessages(sock: WASocket, messages: WAMessage
           userId: user.id,
           url: urlCandidate,
           soundStickersEnabled: cfg.soundStickersEnabled,
+          allowFallback: cfg.soundStickerAllowFallback,
           language: cfg.language,
           botName: cfg.botName,
         });
@@ -237,6 +237,7 @@ export async function handleIncomingMessages(sock: WASocket, messages: WAMessage
           senderJid,
           userId: user.id,
           soundStickersEnabled: cfg.soundStickersEnabled,
+          allowFallback: cfg.soundStickerAllowFallback,
           language: cfg.language,
           botName: cfg.botName,
         });
@@ -282,10 +283,11 @@ async function processUrlMedia(params: {
   userId: string;
   url: string;
   soundStickersEnabled: boolean;
+  allowFallback: boolean;
   language: 'id' | 'en';
   botName: string;
 }): Promise<void> {
-  const { sock, msg, chatJid, senderJid, userId, url, soundStickersEnabled, language, botName } = params;
+  const { sock, msg, chatJid, senderJid, userId, url, soundStickersEnabled, allowFallback, botName } = params;
   const startedAt = Date.now();
   const isTikTok = isTikTokUrl(url);
   const job = createStickerJob({
@@ -304,58 +306,56 @@ async function processUrlMedia(params: {
     abortController: controller,
   });
 
+  const probePath = resolveConfinedTempPath(`url_probe_${job.jobId}.bin`);
+
   try {
     await sendStatusMsg(sock, chatJid, '⏳ Link terdeteksi. Sedang mengunduh media...', msg);
     const resolved = await mediaDownloader.downloadFromUrl(url);
     if (controller.signal.aborted) throw new Error('Proses dibatalkan oleh pengguna.');
 
-    await sendStatusMsg(sock, chatJid, '⚙️ Sedang mengonversi video menjadi stiker & audio Opus...', msg);
+    fs.writeFileSync(probePath, resolved.videoBuffer);
+    const probe = await probeMediaStream(probePath);
+    const hasAudioSource = Boolean(resolved.audioBuffer || probe.hasAudio);
+
+    if (hasAudioSource) {
+      await sendStatusMsg(sock, chatJid, '⚙️ Sedang membuat Sound Sticker native (animated WebP + audio Opus)...', msg);
+      await processAndSendSoundSticker({
+        sock,
+        chatJid,
+        senderJid,
+        userId,
+        job,
+        startedAt,
+        inputType: isTikTok ? 'tiktok' : 'video',
+        mediaBuffer: resolved.videoBuffer,
+        audioBuffer: resolved.audioBuffer,
+        quoted: msg,
+        botName,
+        soundStickersEnabled,
+        allowFallback,
+      });
+      return;
+    }
+
+    // Video URL has no audio stream -> send standard animated WebP sticker
+    await sendStatusMsg(sock, chatJid, '⚙️ Link video tidak memiliki audio; mengonversi menjadi animated sticker...', msg);
     const videoRes = await videoToAnimatedWebp(resolved.videoBuffer, {
       packName: botName,
       publisher: 'Sticker Sound Bot',
     });
 
-    let opusRes: Awaited<ReturnType<typeof audioToOpus>> | undefined;
-    if (videoRes.hasOriginalAudio || resolved.audioBuffer) {
-      try {
-        opusRes = await audioToOpus(resolved.audioBuffer || resolved.videoBuffer);
-      } catch (audioErr) {
-        logger.warn({ err: sanitizeErrorMessage(audioErr) }, 'Could not extract audio from URL video');
-      }
-    }
-
-    const sendRes = await sendStickerOrSoundSticker({
-      sock,
-      jid: chatJid,
-      webpBuffer: videoRes.webpBuffer,
-      opusBuffer: opusRes?.opusBuffer,
-      quoted: msg,
-      soundStickersEnabled,
-      language,
-    });
-
+    await sock.sendMessage(chatJid, { sticker: videoRes.webpBuffer }, { quoted: msg });
     const previewPath = saveStickerPreview(job.jobId, videoRes.webpBuffer);
-    const finalOutputType =
-      sendRes.deliveredMode === 'native_experimental'
-        ? 'sound_sticker'
-        : sendRes.deliveredMode === 'fallback_separate'
-          ? 'fallback_sticker_audio'
-          : 'animated_sticker';
 
     completeStickerJob({
       jobId: job.jobId,
       status: 'SUCCESS',
-      outputType: finalOutputType,
-      soundMode:
-        sendRes.deliveredMode === 'native_experimental'
-          ? 'native_experimental'
-          : sendRes.deliveredMode === 'fallback_separate'
-            ? 'fallback_separate'
-            : 'none',
+      outputType: 'animated_sticker',
+      soundMode: 'none',
       outputFileSize: videoRes.sizeBytes,
       dimensions: `${videoRes.width}x${videoRes.height}`,
       durationSeconds: videoRes.durationSeconds,
-      audioInfo: opusRes ? `OGG/Opus ${Math.round(opusRes.sizeBytes / 1024)}KB` : null,
+      audioInfo: null,
       processingTimeMs: Date.now() - startedAt,
       previewPath,
     });
@@ -389,6 +389,13 @@ async function processUrlMedia(params: {
       msg
     );
   } finally {
+    if (fs.existsSync(probePath)) {
+      try {
+        fs.unlinkSync(probePath);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
     sessionManager.clear(senderJid, chatJid);
   }
 }
@@ -400,10 +407,11 @@ async function processDirectVideo(params: {
   senderJid: string;
   userId: string;
   soundStickersEnabled: boolean;
+  allowFallback: boolean;
   language: 'id' | 'en';
   botName: string;
 }): Promise<void> {
-  const { sock, msg, chatJid, senderJid, userId, soundStickersEnabled, language, botName } = params;
+  const { sock, msg, chatJid, senderJid, userId, soundStickersEnabled, allowFallback, botName } = params;
   const startedAt = Date.now();
   const content = extractMessageContent(msg.message);
   const fileLength = Number(content?.videoMessage?.fileLength || 0);
@@ -481,33 +489,21 @@ async function processDirectVideo(params: {
       return;
     }
 
-    // Video has audio -> remove temp file immediately after processing
+    // Video has audio -> remove temp file and process through unified Native Sound Sticker engine
     try {
-      const videoRes = await videoToAnimatedWebp(buffer, { packName: botName });
-      const opusRes = await audioToOpus(buffer);
-
-      const sendRes = await sendStickerOrSoundSticker({
+      await processAndSendSoundSticker({
         sock,
-        jid: chatJid,
-        webpBuffer: videoRes.webpBuffer,
-        opusBuffer: opusRes.opusBuffer,
+        chatJid,
+        senderJid,
+        userId,
+        job,
+        startedAt,
+        inputType: 'video',
+        mediaBuffer: buffer,
         quoted: msg,
+        botName,
         soundStickersEnabled,
-        language,
-      });
-
-      const previewPath = saveStickerPreview(job.jobId, videoRes.webpBuffer);
-      completeStickerJob({
-        jobId: job.jobId,
-        status: 'SUCCESS',
-        outputType: sendRes.deliveredMode === 'native_experimental' ? 'sound_sticker' : 'fallback_sticker_audio',
-        soundMode: sendRes.deliveredMode === 'native_experimental' ? 'native_experimental' : 'fallback_separate',
-        outputFileSize: videoRes.sizeBytes,
-        dimensions: '512x512',
-        durationSeconds: videoRes.durationSeconds,
-        audioInfo: `OGG/Opus ${Math.round(opusRes.sizeBytes / 1024)}KB`,
-        processingTimeMs: Date.now() - startedAt,
-        previewPath,
+        allowFallback,
       });
     } finally {
       if (fs.existsSync(tempVideoPath)) fs.unlinkSync(tempVideoPath);
@@ -622,6 +618,7 @@ async function processPairedAudioSession(params: {
   sessionMediaPath: string;
   sessionStage: 'AWAITING_AUDIO_FOR_VIDEO' | 'AWAITING_AUDIO_FOR_IMAGE';
   soundStickersEnabled: boolean;
+  allowFallback: boolean;
   language: 'id' | 'en';
   botName: string;
 }): Promise<void> {
@@ -634,7 +631,7 @@ async function processPairedAudioSession(params: {
     sessionMediaPath,
     sessionStage,
     soundStickersEnabled,
-    language,
+    allowFallback,
     botName,
   } = params;
   const startedAt = Date.now();
@@ -652,7 +649,7 @@ async function processPairedAudioSession(params: {
       throw new Error('Media sesi sebelumnya sudah kedaluwarsa. Silakan kirim ulang gambar atau video.');
     }
 
-    await sendStatusMsg(sock, chatJid, '🎵 Audio diterima! Sedang menggabungkan media menjadi Sound Sticker...', msg);
+    await sendStatusMsg(sock, chatJid, '🎵 Audio diterima! Sedang membuat Sound Sticker native...', msg);
     const baseMediaBuffer = fs.readFileSync(sessionMediaPath);
     const audioBuffer = (await downloadMediaMessage(
       msg,
@@ -665,33 +662,20 @@ async function processPairedAudioSession(params: {
       throw new Error(`Ukuran audio melebihi batas ${appConfig.maxAudioSizeMb} MB.`);
     }
 
-    const opusRes = await audioToOpus(audioBuffer);
-    const stickerRes = isVideo
-      ? await videoToAnimatedWebp(baseMediaBuffer, { packName: botName })
-      : await imageToAnimatedWebp(baseMediaBuffer, { packName: botName, durationSeconds: Math.min(5, Math.max(1, opusRes.durationSeconds)) });
-
-    const sendRes = await sendStickerOrSoundSticker({
+    await processAndSendSoundSticker({
       sock,
-      jid: chatJid,
-      webpBuffer: stickerRes.webpBuffer,
-      opusBuffer: opusRes.opusBuffer,
+      chatJid,
+      senderJid,
+      userId,
+      job,
+      startedAt,
+      inputType: isVideo ? 'video_audio' : 'image_audio',
+      mediaBuffer: baseMediaBuffer,
+      audioBuffer,
       quoted: msg,
+      botName,
       soundStickersEnabled,
-      language,
-    });
-
-    const previewPath = saveStickerPreview(job.jobId, stickerRes.webpBuffer);
-    completeStickerJob({
-      jobId: job.jobId,
-      status: 'SUCCESS',
-      outputType: sendRes.deliveredMode === 'native_experimental' ? 'sound_sticker' : 'fallback_sticker_audio',
-      soundMode: sendRes.deliveredMode === 'native_experimental' ? 'native_experimental' : 'fallback_separate',
-      outputFileSize: stickerRes.sizeBytes,
-      dimensions: '512x512',
-      durationSeconds: opusRes.durationSeconds,
-      audioInfo: `OGG/Opus ${Math.round(opusRes.sizeBytes / 1024)}KB`,
-      processingTimeMs: Date.now() - startedAt,
-      previewPath,
+      allowFallback,
     });
   } catch (err) {
     const errMsg = sanitizeErrorMessage(err);

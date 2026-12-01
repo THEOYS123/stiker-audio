@@ -234,7 +234,7 @@ export function completeStickerJob(params: {
   jobId: string;
   status: JobStatus;
   outputType?: OutputType;
-  soundMode?: 'native_experimental' | 'fallback_separate' | 'none';
+  soundMode?: StickerJobRecord['soundMode'];
   outputFileSize?: number | null;
   dimensions?: string | null;
   durationSeconds?: number | null;
