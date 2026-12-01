@@ -1,0 +1,454 @@
+import crypto from 'node:crypto';
+import { getDb } from '../db/database';
+import { normalizeJid, normalizePhone } from './adminService';
+import type { InputType, JobStatus, OutputType, StickerJobRecord, UserRecord } from '../../shared/types';
+
+function mapUserRow(r: Record<string, unknown>): UserRecord {
+  return {
+    id: String(r.id),
+    jid: String(r.jid),
+    phone: String(r.phone),
+    pushName: r.push_name ? String(r.push_name) : null,
+    firstSeen: String(r.first_seen),
+    lastSeen: String(r.last_seen),
+    totalUsage: Number(r.total_usage) || 0,
+    successfulJobs: Number(r.successful_jobs) || 0,
+    failedJobs: Number(r.failed_jobs) || 0,
+    soundStickerCount: Number(r.sound_sticker_count) || 0,
+    animatedStickerCount: Number(r.animated_sticker_count) || 0,
+    staticStickerCount: Number(r.static_sticker_count) || 0,
+    tiktokCount: Number(r.tiktok_count) || 0,
+    videoCount: Number(r.video_count) || 0,
+    imageCount: Number(r.image_count) || 0,
+    audioCount: Number(r.audio_count) || 0,
+    announcementOptIn: Boolean(r.announcement_opt_in),
+    welcomeSent: Boolean(r.welcome_sent),
+    status: r.status === 'BLOCKED' ? 'BLOCKED' : 'ACTIVE',
+  };
+}
+
+function mapJobRow(r: Record<string, unknown>): StickerJobRecord {
+  return {
+    jobId: String(r.job_id),
+    userId: String(r.user_id),
+    userPhone: r.user_phone ? String(r.user_phone) : undefined,
+    userPushName: r.user_push_name ? String(r.user_push_name) : null,
+    inputType: r.input_type as InputType,
+    sourceType: String(r.source_type),
+    outputType: r.output_type as OutputType,
+    soundEnabled: Boolean(r.sound_enabled),
+    soundMode: (r.sound_mode as StickerJobRecord['soundMode']) || 'none',
+    inputFileSize: r.input_file_size != null ? Number(r.input_file_size) : null,
+    outputFileSize: r.output_file_size != null ? Number(r.output_file_size) : null,
+    dimensions: r.dimensions ? String(r.dimensions) : null,
+    durationSeconds: r.duration_seconds != null ? Number(r.duration_seconds) : null,
+    audioInfo: r.audio_info ? String(r.audio_info) : null,
+    processingTimeMs: r.processing_time_ms != null ? Number(r.processing_time_ms) : null,
+    status: r.status as JobStatus,
+    errorCode: r.error_code ? String(r.error_code) : null,
+    errorMessage: r.error_message ? String(r.error_message) : null,
+    previewPath: r.preview_path ? String(r.preview_path) : null,
+    createdAt: String(r.created_at),
+    completedAt: r.completed_at ? String(r.completed_at) : null,
+  };
+}
+
+export function upsertUserInteraction(params: {
+  jid: string;
+  pushName?: string | null;
+  incrementUsage?: boolean;
+}): { user: UserRecord; isNew: boolean } {
+  const db = getDb();
+  const normJid = normalizeJid(params.jid);
+  const phone = normalizePhone(params.jid);
+  const now = new Date().toISOString();
+
+  const existing = db.prepare('SELECT * FROM users WHERE jid = ? OR phone = ? LIMIT 1').get(normJid, phone) as
+    | Record<string, unknown>
+    | undefined;
+
+  if (!existing) {
+    const id = `USR-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    db.prepare(`
+      INSERT INTO users (
+        id, jid, phone, push_name, first_seen, last_seen,
+        total_usage, announcement_opt_in, welcome_sent, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, 'ACTIVE')
+    `).run(id, normJid, phone, params.pushName?.trim() || null, now, now, params.incrementUsage ? 1 : 0);
+
+    const created = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as Record<string, unknown>;
+    return { user: mapUserRow(created), isNew: true };
+  }
+
+  db.prepare(`
+    UPDATE users SET
+      last_seen = ?,
+      push_name = COALESCE(NULLIF(?, ''), push_name),
+      total_usage = total_usage + ?
+    WHERE id = ?
+  `).run(now, params.pushName?.trim() || '', params.incrementUsage ? 1 : 0, String(existing.id));
+
+  const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(String(existing.id)) as Record<string, unknown>;
+  return { user: mapUserRow(updated), isNew: false };
+}
+
+export function markWelcomeSent(userId: string): void {
+  const db = getDb();
+  db.prepare('UPDATE users SET welcome_sent = 1 WHERE id = ?').run(userId);
+}
+
+export function setAnnouncementOptIn(jidOrPhone: string, optIn: boolean): boolean {
+  const db = getDb();
+  const normJid = normalizeJid(jidOrPhone);
+  const phone = normalizePhone(jidOrPhone);
+  const res = db
+    .prepare('UPDATE users SET announcement_opt_in = ? WHERE jid = ? OR phone = ?')
+    .run(optIn ? 1 : 0, normJid, phone);
+  return res.changes > 0;
+}
+
+export function getUserByIdentifier(identifier: string): UserRecord | null {
+  const db = getDb();
+  const phone = normalizePhone(identifier);
+  const normJid = normalizeJid(identifier);
+  const row = db
+    .prepare('SELECT * FROM users WHERE id = ? OR jid = ? OR phone = ? LIMIT 1')
+    .get(identifier.trim(), normJid, phone) as Record<string, unknown> | undefined;
+  return row ? mapUserRow(row) : null;
+}
+
+export function listUsers(params: {
+  search?: string;
+  filter?: 'all' | 'active' | 'new' | 'opted_in' | 'blocked';
+  sort?: 'last_seen' | 'first_seen' | 'total_usage' | 'successful_jobs';
+  order?: 'asc' | 'desc';
+  page?: number;
+  pageSize?: number;
+}): { users: UserRecord[]; total: number; page: number; pageSize: number } {
+  const db = getDb();
+  const page = Math.max(1, params.page || 1);
+  const pageSize = Math.min(100, Math.max(1, params.pageSize || 20));
+  const offset = (page - 1) * pageSize;
+
+  const conditions: string[] = [];
+  const bindParams: Array<string | number> = [];
+
+  if (params.search?.trim()) {
+    const q = `%${params.search.trim()}%`;
+    conditions.push('(phone LIKE ? OR push_name LIKE ? OR id LIKE ?)');
+    bindParams.push(q, q, q);
+  }
+
+  const now = Date.now();
+  const sevenDaysAgo = new Date(now - 7 * 24 * 60 * 60 * 1000).toISOString();
+  const oneDayAgo = new Date(now - 24 * 60 * 60 * 1000).toISOString();
+
+  if (params.filter === 'active') {
+    conditions.push("last_seen >= ? AND status = 'ACTIVE'");
+    bindParams.push(sevenDaysAgo);
+  } else if (params.filter === 'new') {
+    conditions.push('first_seen >= ?');
+    bindParams.push(oneDayAgo);
+  } else if (params.filter === 'opted_in') {
+    conditions.push('announcement_opt_in = 1');
+  } else if (params.filter === 'blocked') {
+    conditions.push("status = 'BLOCKED'");
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const sortMap: Record<string, string> = {
+    last_seen: 'last_seen',
+    first_seen: 'first_seen',
+    total_usage: 'total_usage',
+    successful_jobs: 'successful_jobs',
+  };
+  const sortCol = sortMap[params.sort || 'last_seen'] || 'last_seen';
+  const orderDir = params.order === 'asc' ? 'ASC' : 'DESC';
+
+  const countRow = db
+    .prepare(`SELECT COUNT(*) as total FROM users ${whereClause}`)
+    .get(...bindParams) as { total: number };
+
+  const rows = db
+    .prepare(`SELECT * FROM users ${whereClause} ORDER BY ${sortCol} ${orderDir} LIMIT ? OFFSET ?`)
+    .all(...bindParams, pageSize, offset) as Array<Record<string, unknown>>;
+
+  return {
+    users: rows.map(mapUserRow),
+    total: countRow.total,
+    page,
+    pageSize,
+  };
+}
+
+export function deleteUserAndData(userId: string): boolean {
+  const db = getDb();
+  const res = db.prepare('DELETE FROM users WHERE id = ? OR phone = ?').run(userId, normalizePhone(userId));
+  return res.changes > 0;
+}
+
+export function createStickerJob(params: {
+  userId: string;
+  inputType: InputType;
+  sourceType: string;
+  outputType: OutputType;
+  soundEnabled: boolean;
+  inputFileSize?: number | null;
+}): StickerJobRecord {
+  const db = getDb();
+  const jobId = `JOB-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+  const now = new Date().toISOString();
+
+  db.prepare(`
+    INSERT INTO sticker_jobs (
+      job_id, user_id, input_type, source_type, output_type,
+      sound_enabled, sound_mode, input_file_size, status, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, 'none', ?, 'PROCESSING', ?)
+  `).run(
+    jobId,
+    params.userId,
+    params.inputType,
+    params.sourceType,
+    params.outputType,
+    params.soundEnabled ? 1 : 0,
+    params.inputFileSize ?? null,
+    now
+  );
+
+  // Increment input usage counters on user
+  const col =
+    params.inputType === 'tiktok'
+      ? 'tiktok_count'
+      : params.inputType === 'video' || params.inputType === 'video_audio'
+        ? 'video_count'
+        : params.inputType === 'image' || params.inputType === 'image_audio'
+          ? 'image_count'
+          : 'audio_count';
+  db.prepare(`UPDATE users SET ${col} = ${col} + 1 WHERE id = ?`).run(params.userId);
+
+  const row = db.prepare('SELECT * FROM sticker_jobs WHERE job_id = ?').get(jobId) as Record<string, unknown>;
+  return mapJobRow(row);
+}
+
+export function completeStickerJob(params: {
+  jobId: string;
+  status: JobStatus;
+  outputType?: OutputType;
+  soundMode?: 'native_experimental' | 'fallback_separate' | 'none';
+  outputFileSize?: number | null;
+  dimensions?: string | null;
+  durationSeconds?: number | null;
+  audioInfo?: string | null;
+  processingTimeMs: number;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  previewPath?: string | null;
+}): void {
+  const db = getDb();
+  const existing = db.prepare('SELECT user_id, output_type FROM sticker_jobs WHERE job_id = ?').get(params.jobId) as
+    | { user_id: string; output_type: OutputType }
+    | undefined;
+  if (!existing) return;
+
+  const finalOutput = params.outputType || existing.output_type;
+  const now = new Date().toISOString();
+
+  db.prepare(`
+    UPDATE sticker_jobs SET
+      status = ?,
+      output_type = ?,
+      sound_mode = COALESCE(?, sound_mode),
+      output_file_size = ?,
+      dimensions = ?,
+      duration_seconds = ?,
+      audio_info = ?,
+      processing_time_ms = ?,
+      error_code = ?,
+      error_message = ?,
+      preview_path = ?,
+      completed_at = ?
+    WHERE job_id = ?
+  `).run(
+    params.status,
+    finalOutput,
+    params.soundMode ?? null,
+    params.outputFileSize ?? null,
+    params.dimensions ?? null,
+    params.durationSeconds ?? null,
+    params.audioInfo ?? null,
+    params.processingTimeMs,
+    params.errorCode ?? null,
+    params.errorMessage ?? null,
+    params.previewPath ?? null,
+    now,
+    params.jobId
+  );
+
+  if (params.status === 'SUCCESS') {
+    const typeCol =
+      finalOutput === 'sound_sticker'
+        ? 'sound_sticker_count'
+        : finalOutput === 'animated_sticker' || finalOutput === 'fallback_sticker_audio'
+          ? 'animated_sticker_count'
+          : 'static_sticker_count';
+    db.prepare(`UPDATE users SET successful_jobs = successful_jobs + 1, ${typeCol} = ${typeCol} + 1 WHERE id = ?`).run(
+      existing.user_id
+    );
+  } else if (params.status === 'FAILED') {
+    db.prepare('UPDATE users SET failed_jobs = failed_jobs + 1 WHERE id = ?').run(existing.user_id);
+  }
+}
+
+export function listStickerJobs(params: {
+  userId?: string;
+  limit?: number;
+  offset?: number;
+}): StickerJobRecord[] {
+  const db = getDb();
+  const limit = Math.min(200, Math.max(1, params.limit || 50));
+  const offset = Math.max(0, params.offset || 0);
+  if (params.userId) {
+    const rows = db
+      .prepare(`
+        SELECT j.*, u.phone as user_phone, u.push_name as user_push_name
+        FROM sticker_jobs j
+        LEFT JOIN users u ON j.user_id = u.id
+        WHERE j.user_id = ?
+        ORDER BY j.created_at DESC
+        LIMIT ? OFFSET ?
+      `)
+      .all(params.userId, limit, offset) as Array<Record<string, unknown>>;
+    return rows.map(mapJobRow);
+  }
+
+  const rows = db
+    .prepare(`
+      SELECT j.*, u.phone as user_phone, u.push_name as user_push_name
+      FROM sticker_jobs j
+      LEFT JOIN users u ON j.user_id = u.id
+      ORDER BY j.created_at DESC
+      LIMIT ? OFFSET ?
+    `)
+    .all(limit, offset) as Array<Record<string, unknown>>;
+  return rows.map(mapJobRow);
+}
+
+export function getStickerJobById(jobId: string): StickerJobRecord | null {
+  const db = getDb();
+  const row = db
+    .prepare(`
+      SELECT j.*, u.phone as user_phone, u.push_name as user_push_name
+      FROM sticker_jobs j
+      LEFT JOIN users u ON j.user_id = u.id
+      WHERE j.job_id = ?
+    `)
+    .get(jobId) as Record<string, unknown> | undefined;
+  return row ? mapJobRow(row) : null;
+}
+
+export function getUserStatistics(): {
+  totalUsers: number;
+  activeToday: number;
+  activeWeek: number;
+  newToday: number;
+  newMonth: number;
+  totalUsage: number;
+  totalSuccess: number;
+  totalFailed: number;
+  topMediaType: string;
+  peakHour: string;
+} {
+  const db = getDb();
+  const now = Date.now();
+  const dayAgo = new Date(now - 24 * 60 * 60 * 1000).toISOString();
+  const weekAgo = new Date(now - 7 * 24 * 60 * 60 * 1000).toISOString();
+  const monthAgo = new Date(now - 30 * 24 * 60 * 60 * 1000).toISOString();
+
+  const summary = db
+    .prepare(`
+      SELECT
+        COUNT(*) as totalUsers,
+        SUM(CASE WHEN last_seen >= ? THEN 1 ELSE 0 END) as activeToday,
+        SUM(CASE WHEN last_seen >= ? THEN 1 ELSE 0 END) as activeWeek,
+        SUM(CASE WHEN first_seen >= ? THEN 1 ELSE 0 END) as newToday,
+        SUM(CASE WHEN first_seen >= ? THEN 1 ELSE 0 END) as newMonth,
+        COALESCE(SUM(total_usage), 0) as totalUsage,
+        COALESCE(SUM(successful_jobs), 0) as totalSuccess,
+        COALESCE(SUM(failed_jobs), 0) as totalFailed
+      FROM users
+    `)
+    .get(dayAgo, weekAgo, dayAgo, monthAgo) as Record<string, number>;
+
+  const topMedia = db
+    .prepare('SELECT input_type, COUNT(*) as cnt FROM sticker_jobs GROUP BY input_type ORDER BY cnt DESC LIMIT 1')
+    .get() as { input_type: string; cnt: number } | undefined;
+
+  const peakHourRow = db
+    .prepare("SELECT strftime('%H', created_at) as hr, COUNT(*) as cnt FROM sticker_jobs GROUP BY hr ORDER BY cnt DESC LIMIT 1")
+    .get() as { hr: string; cnt: number } | undefined;
+
+  return {
+    totalUsers: summary.totalUsers || 0,
+    activeToday: summary.activeToday || 0,
+    activeWeek: summary.activeWeek || 0,
+    newToday: summary.newToday || 0,
+    newMonth: summary.newMonth || 0,
+    totalUsage: summary.totalUsage || 0,
+    totalSuccess: summary.totalSuccess || 0,
+    totalFailed: summary.totalFailed || 0,
+    topMediaType: topMedia?.input_type || 'Belum ada data',
+    peakHour: peakHourRow?.hr ? `${peakHourRow.hr}:00 UTC` : 'Belum ada data',
+  };
+}
+
+function escapeCsvCell(value: unknown): string {
+  const str = String(value ?? '');
+  const formulaSafe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  if (/[",\n\r]/.test(formulaSafe)) {
+    return `"${formulaSafe.replace(/"/g, '""')}"`;
+  }
+  return formulaSafe;
+}
+
+export function exportUsersCsv(): string {
+  const db = getDb();
+  const rows = db.prepare('SELECT * FROM users ORDER BY last_seen DESC').all() as Array<Record<string, unknown>>;
+  const headers = [
+    'ID',
+    'Phone',
+    'PushName',
+    'FirstSeen',
+    'LastSeen',
+    'TotalUsage',
+    'SuccessfulJobs',
+    'FailedJobs',
+    'SoundStickers',
+    'AnimatedStickers',
+    'StaticStickers',
+    'AnnouncementOptIn',
+    'Status',
+  ];
+  const lines = [headers.join(',')];
+  for (const r of rows) {
+    lines.push(
+      [
+        r.id,
+        r.phone,
+        r.push_name || '',
+        r.first_seen,
+        r.last_seen,
+        r.total_usage,
+        r.successful_jobs,
+        r.failed_jobs,
+        r.sound_sticker_count,
+        r.animated_sticker_count,
+        r.static_sticker_count,
+        r.announcement_opt_in ? 'OPT_IN' : 'OPT_OUT',
+        r.status,
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    );
+  }
+  return lines.join('\n');
+}

@@ -1,0 +1,15 @@
+node_modules
+dist
+dist-server
+data
+auth
+tmp
+.git
+.env
+.env.*
+!.env.example
+.playwright-cli
+*.log
+*.db
+*.db-shm
+*.db-wal

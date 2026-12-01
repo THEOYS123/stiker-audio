@@ -1,0 +1,239 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import { appConfig } from '../config';
+import { logger } from '../logger';
+
+let dbInstance: Database.Database | null = null;
+
+export function getDbPath(): string {
+  return path.join(appConfig.dataDir, 'bot.db');
+}
+
+export function getDb(): Database.Database {
+  if (dbInstance) {
+    return dbInstance;
+  }
+
+  const dbPath = getDbPath();
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new Database(dbPath);
+  db.pragma('journal_mode = WAL');
+  db.pragma('synchronous = NORMAL');
+  db.pragma('foreign_keys = ON');
+  db.pragma('busy_timeout = 5000');
+
+  initializeSchema(db);
+  dbInstance = db;
+  logger.info({ dbPath }, 'SQLite database initialized');
+  return db;
+}
+
+function initializeSchema(db: Database.Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      jid TEXT NOT NULL UNIQUE,
+      phone TEXT NOT NULL,
+      push_name TEXT,
+      first_seen TEXT NOT NULL,
+      last_seen TEXT NOT NULL,
+      total_usage INTEGER NOT NULL DEFAULT 0,
+      successful_jobs INTEGER NOT NULL DEFAULT 0,
+      failed_jobs INTEGER NOT NULL DEFAULT 0,
+      sound_sticker_count INTEGER NOT NULL DEFAULT 0,
+      animated_sticker_count INTEGER NOT NULL DEFAULT 0,
+      static_sticker_count INTEGER NOT NULL DEFAULT 0,
+      tiktok_count INTEGER NOT NULL DEFAULT 0,
+      video_count INTEGER NOT NULL DEFAULT 0,
+      image_count INTEGER NOT NULL DEFAULT 0,
+      audio_count INTEGER NOT NULL DEFAULT 0,
+      announcement_opt_in INTEGER NOT NULL DEFAULT 1,
+      welcome_sent INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'ACTIVE'
+    );
+    CREATE INDEX IF NOT EXISTS idx_users_phone ON users(phone);
+    CREATE INDEX IF NOT EXISTS idx_users_last_seen ON users(last_seen);
+
+    CREATE TABLE IF NOT EXISTS admins (
+      id TEXT PRIMARY KEY,
+      jid TEXT NOT NULL UNIQUE,
+      phone TEXT NOT NULL,
+      push_name TEXT,
+      role TEXT NOT NULL CHECK(role IN ('OWNER', 'ADMIN')),
+      permissions TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      created_by TEXT NOT NULL,
+      is_active INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE INDEX IF NOT EXISTS idx_admins_phone ON admins(phone);
+
+    CREATE TABLE IF NOT EXISTS sticker_jobs (
+      job_id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      input_type TEXT NOT NULL,
+      source_type TEXT NOT NULL,
+      output_type TEXT NOT NULL,
+      sound_enabled INTEGER NOT NULL DEFAULT 0,
+      sound_mode TEXT NOT NULL DEFAULT 'none',
+      input_file_size INTEGER,
+      output_file_size INTEGER,
+      dimensions TEXT,
+      duration_seconds REAL,
+      audio_info TEXT,
+      processing_time_ms INTEGER,
+      status TEXT NOT NULL,
+      error_code TEXT,
+      error_message TEXT,
+      preview_path TEXT,
+      created_at TEXT NOT NULL,
+      completed_at TEXT,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_jobs_user ON sticker_jobs(user_id);
+    CREATE INDEX IF NOT EXISTS idx_jobs_status ON sticker_jobs(status);
+    CREATE INDEX IF NOT EXISTS idx_jobs_created ON sticker_jobs(created_at);
+
+    CREATE TABLE IF NOT EXISTS broadcasts (
+      broadcast_id TEXT PRIMARY KEY,
+      message TEXT NOT NULL,
+      created_by TEXT NOT NULL,
+      total_recipients INTEGER NOT NULL DEFAULT 0,
+      successful INTEGER NOT NULL DEFAULT 0,
+      failed INTEGER NOT NULL DEFAULT 0,
+      skipped INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      completed_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS broadcast_recipients (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      broadcast_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      jid TEXT NOT NULL,
+      phone TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'PENDING',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      error_message TEXT,
+      updated_at TEXT NOT NULL,
+      UNIQUE(broadcast_id, phone),
+      FOREIGN KEY (broadcast_id) REFERENCES broadcasts(broadcast_id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_br_status ON broadcast_recipients(broadcast_id, status);
+
+    CREATE TABLE IF NOT EXISTS bug_reports (
+      bug_id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      reporter_phone TEXT NOT NULL,
+      reporter_name TEXT,
+      category TEXT NOT NULL,
+      description TEXT NOT NULL,
+      related_job_id TEXT,
+      diagnostic_summary TEXT,
+      status TEXT NOT NULL DEFAULT 'NEW',
+      admin_note TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_bugs_status ON bug_reports(status);
+
+    CREATE TABLE IF NOT EXISTS bot_config (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      bot_name TEXT NOT NULL,
+      welcome_title TEXT NOT NULL,
+      welcome_message TEXT NOT NULL,
+      description TEXT NOT NULL,
+      footer TEXT NOT NULL,
+      info_text TEXT NOT NULL,
+      language TEXT NOT NULL DEFAULT 'id',
+      communication_style TEXT NOT NULL DEFAULT 'friendly',
+      sound_stickers_enabled INTEGER NOT NULL DEFAULT 0,
+      maintenance_mode INTEGER NOT NULL DEFAULT 0,
+      retention_days INTEGER NOT NULL DEFAULT 14,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      actor_jid TEXT NOT NULL,
+      actor_phone TEXT NOT NULL,
+      action TEXT NOT NULL,
+      target TEXT NOT NULL,
+      result TEXT NOT NULL,
+      details TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at);
+
+    CREATE TABLE IF NOT EXISTS dashboard_auth (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      username TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
+}
+
+export async function createDatabaseBackup(): Promise<{ filename: string; path: string; sizeBytes: number }> {
+  const db = getDb();
+  const backupDir = path.join(appConfig.dataDir, 'backups');
+  fs.mkdirSync(backupDir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const filename = `sticker-bot-backup-${stamp}.db`;
+  const destPath = path.join(backupDir, filename);
+  await db.backup(destPath);
+  const stat = fs.statSync(destPath);
+  return { filename, path: destPath, sizeBytes: stat.size };
+}
+
+export function getStorageStats(): { dataDir: string; writable: boolean; dbSizeBytes: number } {
+  let writable = false;
+  try {
+    fs.accessSync(appConfig.dataDir, fs.constants.W_OK);
+    writable = true;
+  } catch {
+    writable = false;
+  }
+  let dbSizeBytes = 0;
+  try {
+    const dbPath = getDbPath();
+    if (fs.existsSync(dbPath)) {
+      dbSizeBytes = fs.statSync(dbPath).size;
+    }
+  } catch {
+    dbSizeBytes = 0;
+  }
+  return {
+    dataDir: appConfig.dataDir,
+    writable,
+    dbSizeBytes,
+  };
+}
+
+export function runRetentionCleanup(retentionDays: number): { deletedJobs: number; deletedPreviews: number } {
+  const db = getDb();
+  const cutoff = new Date(Date.now() - Math.max(1, retentionDays) * 24 * 60 * 60 * 1000).toISOString();
+  const oldPreviews = db
+    .prepare('SELECT preview_path FROM sticker_jobs WHERE created_at < ? AND preview_path IS NOT NULL')
+    .all(cutoff) as Array<{ preview_path: string }>;
+
+  let deletedPreviews = 0;
+  const resolvedBase = path.resolve(appConfig.stickerPreviewDir);
+  for (const row of oldPreviews) {
+    const full = path.resolve(appConfig.stickerPreviewDir, path.basename(row.preview_path));
+    if (full.startsWith(resolvedBase + path.sep) && fs.existsSync(full)) {
+      try {
+        fs.unlinkSync(full);
+        deletedPreviews++;
+      } catch {
+        // Ignore cleanup race
+      }
+    }
+  }
+
+  const res = db.prepare('DELETE FROM sticker_jobs WHERE created_at < ?').run(cutoff);
+  return { deletedJobs: res.changes, deletedPreviews };
+}
