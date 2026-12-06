@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   Activity,
   Cpu,
+  FlaskConical,
   HardDrive,
   Link2,
   Phone,
@@ -37,12 +38,27 @@ function formatBytes(bytes: number | null): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function formatTimeStamp(iso: string | null): string {
+  if (!iso) return 'Belum ada';
+  try {
+    return new Date(iso).toLocaleString('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return iso;
+  }
+}
+
 export const OverviewPanel: React.FC<OverviewPanelProps> = ({ token, overview, recentJobs, onRefresh }) => {
   const [phoneInput, setPhoneInput] = useState(overview.whatsapp.pairingPhone || '');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const wa = overview.whatsapp;
+  const telemetry = overview.nativeSoundStickerTelemetry;
   const connColors: Record<string, string> = {
     connected: 'text-emerald-400',
     connecting: 'text-cyan-400',
@@ -114,6 +130,25 @@ export const OverviewPanel: React.FC<OverviewPanelProps> = ({ token, overview, r
     }
   };
 
+  const handleRunSelfTest = async () => {
+    setBusyAction('selftest');
+    setFeedback(null);
+    try {
+      const res = await api.runSoundStickerSelfTest(token);
+      await onRefresh();
+      setFeedback({
+        type: res.telemetry.lastTestOk ? 'ok' : 'err',
+        text: res.telemetry.lastTestOk
+          ? `Self-test Native Sound Sticker lulus: ${res.telemetry.lastTestDetails}`
+          : `Self-test gagal: ${res.telemetry.lastTestDetails}`,
+      });
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Gagal menjalankan self-test.' });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Top KPI Summary Row */}
@@ -140,22 +175,22 @@ export const OverviewPanel: React.FC<OverviewPanelProps> = ({ token, overview, r
             {overview.processing.totalSuccess}
           </div>
           <div className="mt-1.5 text-xs text-slate-400 tabular-nums">
-            Gagal: {overview.processing.totalFailed} · Aktif: {overview.processing.activeProcessing} · Antrean:{' '}
+            Gagal: {overview.processing.totalFailed} · Sesi aktif: {overview.sessionsSummary.totalActive} · Antrean:{' '}
             {overview.processing.queued}
           </div>
         </div>
 
         <div className="bg-[#0D1322] border border-slate-800/80 rounded-xl p-5">
           <div className="flex items-center justify-between text-xs text-slate-400 mb-2">
-            <span>Pengguna & Admin</span>
+            <span>Pengguna & Provider</span>
             <Server className="w-4 h-4 text-emerald-400" />
           </div>
           <div className="text-2xl font-semibold text-white tabular-nums font-mono">
             {overview.administration.userCount}
           </div>
           <div className="mt-1.5 text-xs text-slate-400 tabular-nums">
-            Aktif 7h: {overview.administration.activeUsers7d} · Baru hari ini: {overview.administration.newUsersToday}{' '}
-            · Admin: {overview.administration.adminCount}
+            Aktif 7h: {overview.administration.activeUsers7d} · Admin: {overview.administration.adminCount} · Provider:{' '}
+            {overview.providersSummary.enabled}/{overview.providersSummary.total}
           </div>
         </div>
 
@@ -318,17 +353,19 @@ export const OverviewPanel: React.FC<OverviewPanelProps> = ({ token, overview, r
           </div>
         </section>
 
-        {/* Bot, Media Engine & Sound Sticker Compatibility */}
+        {/* Bot, Media Engine & Sound Sticker Compatibility + Telemetry */}
         <section className="lg:col-span-5 bg-[#0D1322] border border-slate-800/80 rounded-xl p-6 space-y-4">
           <div className="pb-3 border-b border-slate-800/80 flex items-center justify-between">
-            <h2 className="text-base font-semibold text-white">Informasi Bot & Sistem</h2>
+            <h2 className="text-base font-semibold text-white">Sistem & Native Sound Sticker</h2>
             <span className="text-xs font-mono text-slate-400">v{overview.appVersion}</span>
           </div>
 
-          <dl className="space-y-2.5 text-xs">
+          <dl className="space-y-2 text-xs">
             <div className="flex justify-between gap-4">
               <dt className="text-slate-400 shrink-0 whitespace-nowrap">Nama Bot</dt>
-              <dd className="text-slate-100 font-medium text-right truncate">{overview.botConfig.botName}</dd>
+              <dd className="text-slate-100 font-medium text-right truncate">
+                {overview.botConfig.botName} · Konfirmasi: {overview.botConfig.mediaConfirmationEnabled ? 'ON' : 'OFF'}
+              </dd>
             </div>
             <div className="flex justify-between gap-4">
               <dt className="text-slate-400 shrink-0 whitespace-nowrap">Uptime Proses</dt>
@@ -352,23 +389,25 @@ export const OverviewPanel: React.FC<OverviewPanelProps> = ({ token, overview, r
                 {overview.system.storage.dataDir} ({formatBytes(overview.system.storage.dbSizeBytes)})
               </dd>
             </div>
-            <div className="flex justify-between gap-4">
-              <dt className="text-slate-400 shrink-0 whitespace-nowrap">Sesi Media Aktif</dt>
-              <dd className="text-slate-100 font-mono tabular-nums">{overview.processing.activeSessions}</dd>
-            </div>
           </dl>
 
-          <div className="pt-3 border-t border-slate-800/80">
-            <div className="flex items-center justify-between mb-1.5">
+          <div className="pt-3 border-t border-slate-800/80 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-medium text-cyan-300 flex items-center gap-1.5">
                 <Volume2 className="w-3.5 h-3.5" /> Sound Sticker Engine
               </span>
-              <span className="text-xs font-mono text-slate-300">
-                Baileys {overview.soundStickerCompatibility.baileysVersion}
-              </span>
+              <button
+                type="button"
+                onClick={handleRunSelfTest}
+                disabled={busyAction !== null}
+                className="px-2.5 py-1 rounded border border-cyan-500/40 text-cyan-300 hover:bg-cyan-500/10 text-[11px] flex items-center gap-1 whitespace-nowrap"
+              >
+                <FlaskConical className="w-3 h-3" />
+                {busyAction === 'selftest' ? 'Menguji...' : 'Run Self-Test'}
+              </button>
             </div>
-            <p className="text-xs text-slate-400 leading-relaxed">{overview.soundStickerCompatibility.notes}</p>
-            <div className="mt-2.5 grid grid-cols-3 gap-2 text-[11px] font-mono">
+
+            <div className="grid grid-cols-3 gap-2 text-[11px] font-mono">
               <div className="px-2 py-1 rounded bg-[#070B14] border border-slate-800 flex items-center justify-between">
                 <span className="text-slate-400">F134</span>
                 <span className={overview.soundStickerCompatibility.nativeProtoField134 ? 'text-emerald-400' : 'text-rose-400'}>
@@ -388,20 +427,37 @@ export const OverviewPanel: React.FC<OverviewPanelProps> = ({ token, overview, r
                 </span>
               </div>
             </div>
-            <div className="mt-2 text-xs text-slate-300 flex items-center justify-between">
-              <span>Mode aktif:</span>
-              <span
-                className={`font-mono ${
-                  overview.soundStickerCompatibility.activeMode === 'native_field_134'
-                    ? 'text-emerald-400'
-                    : overview.soundStickerCompatibility.activeMode === 'fallback_sticker_plus_audio'
-                      ? 'text-amber-400'
-                      : 'text-rose-400'
-                }`}
-              >
-                {overview.soundStickerCompatibility.activeMode}
-              </span>
-            </div>
+
+            <dl className="space-y-1.5 text-[11px] pt-1">
+              <div className="flex justify-between gap-2">
+                <dt className="text-slate-400">Mode aktif</dt>
+                <dd className="font-mono text-emerald-400">{overview.soundStickerCompatibility.activeMode}</dd>
+              </div>
+              <div className="flex justify-between gap-2">
+                <dt className="text-slate-400">Sukses kirim terakhir</dt>
+                <dd className="font-mono text-slate-200 truncate">
+                  {telemetry.lastSuccessAt
+                    ? `${formatTimeStamp(telemetry.lastSuccessAt)} (${telemetry.lastSuccessJobId})`
+                    : 'Belum ada'}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-2">
+                <dt className="text-slate-400">Gagal kirim terakhir</dt>
+                <dd className="font-mono text-rose-300/90 truncate">
+                  {telemetry.lastFailureAt
+                    ? `${formatTimeStamp(telemetry.lastFailureAt)} · ${telemetry.lastFailureReason || ''}`
+                    : 'Belum ada'}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-2">
+                <dt className="text-slate-400">Hasil self-test terakhir</dt>
+                <dd className={`font-mono truncate ${telemetry.lastTestOk ? 'text-emerald-400' : 'text-slate-400'}`}>
+                  {telemetry.lastTestAt
+                    ? `${telemetry.lastTestOk ? 'PASS' : 'FAIL'} · ${formatTimeStamp(telemetry.lastTestAt)}`
+                    : 'Belum dijalankan'}
+                </dd>
+              </div>
+            </dl>
           </div>
         </section>
       </div>

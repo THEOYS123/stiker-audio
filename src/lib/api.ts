@@ -7,7 +7,14 @@ import type {
   BugReportRecord,
   BugStatus,
   DashboardOverview,
+  JobStatus,
+  MediaSessionRecord,
+  NativeSoundStickerTelemetry,
   Permission,
+  PlatformProviderId,
+  ProviderStatusRecord,
+  SessionState,
+  SoundStickerCompatibility,
   StickerJobRecord,
   UserRecord,
 } from '../shared/types';
@@ -65,6 +72,32 @@ export const api = {
       body: JSON.stringify({ username, password }),
     }),
   getOverview: (token: string) => requestJson<DashboardOverview>('/api/dashboard/overview', {}, token),
+
+  runSoundStickerSelfTest: (token: string) =>
+    requestJson<{ telemetry: NativeSoundStickerTelemetry; compatibility: SoundStickerCompatibility }>(
+      '/api/sound-sticker/test',
+      { method: 'POST' },
+      token
+    ),
+
+  listSessions: (token: string, state: SessionState | 'ACTIVE' | 'ALL' = 'ACTIVE', limit = 60) =>
+    requestJson<{
+      sessions: MediaSessionRecord[];
+      summary: DashboardOverview['sessionsSummary'];
+    }>(`/api/sessions?state=${encodeURIComponent(state)}&limit=${limit}`, {}, token),
+
+  cancelSession: (token: string, sessionId: string) =>
+    requestJson<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/cancel`, { method: 'POST' }, token),
+
+  listProviders: (token: string) =>
+    requestJson<{ providers: ProviderStatusRecord[] }>('/api/providers', {}, token),
+
+  toggleProvider: (token: string, provider: PlatformProviderId, enabled: boolean) =>
+    requestJson<{ provider: ProviderStatusRecord }>(
+      `/api/providers/${encodeURIComponent(provider)}`,
+      { method: 'PATCH', body: JSON.stringify({ enabled }) },
+      token
+    ),
 
   requestPairingCode: (token: string, phoneNumber: string) =>
     requestJson<{ ok: boolean; pairingCode?: string; whatsapp: DashboardOverview['whatsapp'] }>(
@@ -132,8 +165,21 @@ export const api = {
     return res.text();
   },
 
-  listJobs: (token: string, limit = 20) =>
-    requestJson<{ jobs: StickerJobRecord[] }>(`/api/jobs?limit=${limit}`, {}, token),
+  listJobs: (
+    token: string,
+    limitOrParams: number | { search?: string; status?: JobStatus | 'ALL'; inputType?: string; limit?: number } = 20
+  ) => {
+    const params = typeof limitOrParams === 'number' ? { limit: limitOrParams } : limitOrParams;
+    const qs = new URLSearchParams();
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.search) qs.set('search', params.search);
+    if (params.status && params.status !== 'ALL') qs.set('status', params.status);
+    if (params.inputType && params.inputType !== 'ALL') qs.set('inputType', params.inputType);
+    return requestJson<{ jobs: StickerJobRecord[] }>(`/api/jobs?${qs.toString()}`, {}, token);
+  },
+
+  cancelJob: (token: string, jobId: string) =>
+    requestJson<{ ok: boolean }>(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }, token),
 
   listAdmins: (token: string) => requestJson<{ admins: AdminRecord[] }>('/api/admins', {}, token),
   addAdmin: (token: string, payload: { phone: string; pushName?: string; permissions: Permission[] }) =>

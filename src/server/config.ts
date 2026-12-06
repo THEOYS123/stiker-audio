@@ -59,17 +59,23 @@ export interface AppConfig {
   sessionTtlSeconds: number;
   retentionDays: number;
   downloadTimeoutMs: number;
+  mediaConfirmationEnabled: boolean;
+  maxConcurrentJobsPerUser: number;
+  cooldownSeconds: number;
+  maxQueueSize: number;
+  retryMediaDir: string;
 }
 
 const dataDir = resolveWritableDir(process.env.DATA_DIR, 'data');
 const authDir = resolveWritableDir(process.env.AUTH_DIR || path.join(dataDir, 'auth'), 'data/auth');
 const tempDir = resolveWritableDir(process.env.TEMP_DIR, 'tmp/sticker-bot');
 const stickerPreviewDir = resolveWritableDir(path.join(dataDir, 'previews'), 'data/previews');
+const retryMediaDir = resolveWritableDir(path.join(dataDir, 'retry_media'), 'data/retry_media');
 
 export const appConfig: AppConfig = {
   port: parsePositiveInt(process.env.PORT, 3000),
   nodeEnv: process.env.NODE_ENV || 'development',
-  appVersion: '1.0.0',
+  appVersion: '1.2.0',
   waPhoneNumber: (process.env.WA_PHONE_NUMBER || '').replace(/\D/g, ''),
   ownerJid: (process.env.OWNER_JID || process.env.ADMIN_JID || '').trim(),
   adminJid: (process.env.ADMIN_JID || process.env.OWNER_JID || '').trim(),
@@ -89,9 +95,14 @@ export const appConfig: AppConfig = {
   maxImageSizeMb: parsePositiveInt(process.env.MAX_IMAGE_SIZE_MB, 15),
   maxAudioSizeMb: parsePositiveInt(process.env.MAX_AUDIO_SIZE_MB, 15),
   defaultStickerDuration: Math.min(10, parsePositiveInt(process.env.DEFAULT_STICKER_DURATION, 5)),
-  sessionTtlSeconds: parsePositiveInt(process.env.SESSION_TTL_SECONDS, 600),
+  sessionTtlSeconds: parsePositiveInt(process.env.SESSION_TTL_SECONDS, 900),
   retentionDays: parsePositiveInt(process.env.RETENTION_DAYS, 14),
   downloadTimeoutMs: parsePositiveInt(process.env.DOWNLOAD_TIMEOUT_MS, 25000),
+  mediaConfirmationEnabled: parseBoolEnv(process.env.MEDIA_CONFIRMATION_ENABLED, true),
+  maxConcurrentJobsPerUser: parsePositiveInt(process.env.MAX_CONCURRENT_JOBS_PER_USER, 2),
+  cooldownSeconds: parsePositiveInt(process.env.COOLDOWN_SECONDS, 3),
+  maxQueueSize: parsePositiveInt(process.env.MAX_QUEUE_SIZE, 20),
+  retryMediaDir,
 };
 
 export function validateSoundStickerConfig(cfg: AppConfig = appConfig): { valid: boolean; errors: string[] } {

@@ -14,9 +14,7 @@ import {
 } from '../services/adminService';
 import {
   cancelBroadcast,
-  countEligibleRecipients,
   createDraftBroadcast,
-  getBroadcastById,
   listBroadcasts,
 } from '../services/broadcastService';
 import {
@@ -29,19 +27,31 @@ import {
 import { getBotConfig, renderTemplatePlaceholders, resetWelcomeMessage, updateBotConfig } from '../services/configService';
 import { sessionManager } from '../services/sessionService';
 import {
+  getRetryableFailedJobForUser,
+  getStickerUserSettings,
   getUserByIdentifier,
   getUserStatistics,
   listStickerJobs,
   listUsers,
   setAnnouncementOptIn,
+  updateStickerUserSettings,
 } from '../services/userService';
 import { ALL_PERMISSIONS, type Permission, type UserRecord } from '../../shared/types';
 import { whatsappManager } from './connectionManager';
 import { getSoundStickerCompatibility } from '../../services/soundSticker/soundSticker.service';
+import { parseBotCommand, parseCropArg, parseQualityArg, parseTrimRange } from './commandParser';
 
 async function reply(sock: WASocket, chatJid: string, text: string, quoted?: WAMessage): Promise<WAMessage | undefined> {
   return sock.sendMessage(chatJid, { text }, { quoted });
 }
+
+export type RetryJobRunner = (params: {
+  sock: WASocket;
+  msg: WAMessage;
+  chatJid: string;
+  senderJid: string;
+  user: UserRecord;
+}) => Promise<boolean>;
 
 export async function handleBotCommand(params: {
   sock: WASocket;
@@ -50,75 +60,253 @@ export async function handleBotCommand(params: {
   senderJid: string;
   user: UserRecord;
   rawText: string;
+  onRetryJob?: RetryJobRunner;
 }): Promise<boolean> {
-  const { sock, msg, chatJid, senderJid, user, rawText } = params;
-  const trimmed = rawText.trim();
-  if (!trimmed.startsWith('!')) return false;
+  const { sock, msg, chatJid, senderJid, user, rawText, onRetryJob } = params;
+  const isVerifiedAdmin = Boolean(findAdminByJidOrPhone(senderJid));
+  const parsed = parseBotCommand(rawText, { allowUnprefixedAdmin: isVerifiedAdmin });
+  if (!parsed) return false;
 
-  const firstSpace = trimmed.search(/\s/);
-  const cmd = (firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace)).toLowerCase();
-  const argsText = firstSpace === -1 ? '' : trimmed.slice(firstSpace + 1).trim();
+  const { command: cmd, argsText } = parsed;
   const cfg = getBotConfig();
   const isEn = cfg.language === 'en';
 
   switch (cmd) {
-    case '!menu': {
+    case 'start': {
+      const welcome = renderTemplatePlaceholders(cfg.welcomeMessage, {
+        pushName: user.pushName,
+        phone: user.phone,
+        botName: cfg.botName,
+        version: appConfig.appVersion,
+      });
+      await reply(sock, chatJid, welcome, msg);
+      return true;
+    }
+
+    case 'menu': {
       const text = isEn
-        ? `*${cfg.botName}*\n\nWelcome to the WhatsApp Sticker & Sound Sticker Hub!\n\n*STICKER MAKER*\n• !stiker — Guide to creating image/video stickers\n• !sound — Guide to creating sound stickers\n• !batal — Cancel current media process\n\n*BOT INFORMATION*\n• !status — Bot & engine status\n• !info — About this bot\n• !help — All commands\n\n*REPORT & SUPPORT*\n• !bug — Report an issue\n• !myreports — View your bug reports\n\n*PREFERENCES*\n• !startinfo — Enable announcements\n• !stopinfo — Disable announcements\n\n_${cfg.footer}_`
-        : `*${cfg.botName}*\n\nSelamat datang di pusat pembuatan stiker WhatsApp!\n\n*STICKER MAKER*\n• !stiker — Panduan membuat stiker\n• !sound — Panduan membuat sound sticker\n• !batal — Batalkan proses yang berjalan\n\n*BOT INFORMATION*\n• !status — Status bot & media engine\n• !info — Informasi bot\n• !help — Daftar seluruh command\n\n*REPORT & SUPPORT*\n• !bug — Laporkan masalah atau bug\n• !myreports — Lihat laporan bug kamu\n\n*PREFERENSI*\n• !startinfo — Aktifkan pengumuman bot\n• !stopinfo — Matikan pengumuman bot\n\n_${cfg.footer}_`;
+        ? `*${cfg.botName}* (v${appConfig.appVersion})\n\nSend a video, image, or supported link to start — I will show you the options before processing!\n\n*STICKER MAKER*\n• stiker — Guide for static & animated stickers\n• sound — Guide for Native Sound Stickers\n\n*CUSTOMIZATION*\n• potong <start-end> — Trim video duration (e.g. potong 00:02-00:05)\n• crop <fit|fill|center> — Set sticker framing\n• kualitas <small|balanced|high> — Set quality preset\n\n*PROCESS MANAGEMENT*\n• progress — Check active session status\n• riwayat — View your last 5 sticker jobs\n• ulangi — Retry your last failed job\n• batal — Cancel active process\n\n*INFORMATION*\n• status — Bot & media engine status\n• info — About this bot\n• help — Full command guide\n\n*SUPPORT*\n• bug — Report an issue\n• myreports — View your bug reports\n\n*PREFERENCE*\n• startinfo — Enable announcements\n• stopinfo — Disable announcements\n\n_${cfg.footer}_`
+        : `*${cfg.botName}* (v${appConfig.appVersion})\n\nCukup kirim video, gambar, atau link yang didukung — nanti aku tampilkan pilihannya sebelum diproses!\n\n*STICKER MAKER*\n• stiker — Panduan membuat stiker\n• sound — Panduan membuat sound sticker\n\n*CUSTOMIZATION*\n• potong <awal-akhir> — Potong durasi video (contoh: potong 00:02-00:05)\n• crop <fit|fill|center> — Atur pemotongan frame stiker\n• kualitas <small|balanced|high> — Atur preset kualitas stiker\n\n*PROCESS MANAGEMENT*\n• progress — Cek status proses aktifmu\n• riwayat — Lihat 5 riwayat stiker terakhirmu\n• ulangi — Ulangi proses terakhir yang gagal\n• batal — Batalkan proses yang sedang berjalan\n\n*INFORMATION*\n• status — Status bot & media engine\n• info — Informasi tentang bot\n• help — Daftar lengkap perintah\n\n*SUPPORT*\n• bug — Laporkan kendala atau bug\n• myreports — Lihat status laporan bug kamu\n\n*PREFERENCE*\n• startinfo — Aktifkan pengumuman bot\n• stopinfo — Matikan pengumuman bot\n\n_${cfg.footer}_`;
       await reply(sock, chatJid, text, msg);
       return true;
     }
 
-    case '!stiker': {
+    case 'stiker':
+    case 'sticker': {
       const text =
         `*Panduan Membuat Stiker*\n\n` +
-        `1. *Stiker Gambar*: Langsung kirim foto/gambar ke chat ini (tanpa command).\n` +
-        `2. *Stiker Video (Animated)*: Langsung kirim video pendek (maks ${appConfig.defaultStickerDuration} detik diproses).\n` +
-        `3. *Stiker TikTok*: Kirim link video TikTok publik.\n\n` +
-        `Tips: Ketik *!sound* jika ingin membuat stiker bersuara.`;
+        `1. *Kirim Gambar/Foto*: Kamu bisa pilih *Static Sticker* atau *Sound Sticker*.\n` +
+        `2. *Kirim Video*: Kamu bisa pilih *Animated Sticker*, *Sound Sticker* (suara asli), atau *Sound Sticker + Audio Baru* (maks ${cfg.maxStickerDuration} detik).\n` +
+        `3. *Kirim Link Publik*: Saat ini mendukung link *TikTok* dan *Direct Video/Image URL*.\n\n` +
+        `Tips: Gunakan *potong 00:02-00:05*, *crop fill*, atau *kualitas high* sebelum memilih mode!`;
       await reply(sock, chatJid, text, msg);
       return true;
     }
 
-    case '!sound': {
+    case 'sound': {
       const compat = getSoundStickerCompatibility(cfg.soundStickersEnabled, cfg.soundStickerAllowFallback);
       const modeNote =
         compat.activeMode === 'native_field_134'
           ? 'Mode Native Sound Sticker aktif (1 pesan stiker animasi + audio OGG/Opus tertanam).'
           : compat.activeMode === 'fallback_sticker_plus_audio'
-            ? 'Mode fallback manual diaktifkan admin (stiker + audio terpisah).'
+            ? 'Mode fallback manual aktif (stiker + audio terpisah).'
             : compat.notes;
       const text =
         `*Panduan Membuat Sound Sticker*\n\n` +
-        `• *Link TikTok*: Kirim link TikTok publik → bot otomatis mengambil video dan audio.\n` +
-        `• *Video Bersuara*: Kirim video langsung yang memiliki suara.\n` +
-        `• *Video Tanpa Suara / Gambar + Audio*: Kirim video/gambar lebih dulu, lalu *balas (reply)* pesan bot dengan audio atau voice note.\n\n` +
+        `• *Video Bersuara*: Kirim video lalu balas angka *2* untuk pakai suara asli video, atau balas *3* untuk mengganti suaranya dengan audio baru.\n` +
+        `• *Video Tanpa Suara*: Kirim video lalu balas *3* untuk menambahkan audio baru.\n` +
+        `• *Gambar + Audio*: Kirim gambar lalu balas *2*, setelah itu kirim audio atau voice note.\n` +
+        `• *Link TikTok Publik*: Kirim link TikTok lalu pilih *Sound Sticker*.\n\n` +
         `_${modeNote}_`;
       await reply(sock, chatJid, text, msg);
       return true;
     }
 
-    case '!batal': {
+    case 'batal':
+    case 'cancel': {
       const cleared = sessionManager.clear(senderJid, chatJid);
       await reply(
         sock,
         chatJid,
         cleared
-          ? '✅ Proses atau sesi aktif kamu berhasil dibatalkan.'
+          ? '❎ Proses atau sesi aktif kamu berhasil dibatalkan. Kirim media baru kapan saja jika ingin mulai lagi.'
           : 'ℹ️ Tidak ada proses atau sesi yang sedang berjalan saat ini.',
         msg
       );
       return true;
     }
 
-    case '!status': {
+    case 'progress': {
+      const sessions = sessionManager.listActiveMediaSessionsForUser(senderJid, chatJid);
+      if (sessions.length === 0) {
+        await reply(
+          sock,
+          chatJid,
+          'ℹ️ Kamu tidak memiliki sesi media yang sedang aktif saat ini. Kirim video, gambar, atau link untuk memulai.',
+          msg
+        );
+        return true;
+      }
+      const stateLabels: Record<string, string> = {
+        MEDIA_RECEIVED: 'Media diterima',
+        AWAITING_MEDIA_CHOICE: 'Menunggu pilihan (1/2/3)',
+        AWAITING_AUDIO: 'Menunggu file audio / voice note',
+        AWAITING_FINAL_CONFIRMATION: 'Menunggu konfirmasi akhir',
+        QUEUED: 'Dalam antrean',
+        PROCESSING: 'Sedang memproses media',
+        UPLOADING: 'Mengunggah stiker & audio',
+        SENDING: 'Mengirim ke WhatsApp',
+      };
+      const lines = sessions.map((s, idx) => {
+        const remainSec = Math.max(0, Math.round((new Date(s.expiresAt).getTime() - Date.now()) / 1000));
+        const remainMin = Math.ceil(remainSec / 60);
+        const trimInfo =
+          s.trimStart != null && s.trimEnd != null ? ` · Potong: ${s.trimStart}s-${s.trimEnd}s` : '';
+        return `${idx + 1}. *${s.sessionId}* (${s.inputMediaType})\n   Status: ${stateLabels[s.sessionState] || s.sessionState}\n   Setelan: Crop ${s.cropMode} · Kualitas ${s.qualityPreset}${trimInfo}\n   Kedaluwarsa: ~${remainMin} menit lagi`;
+      });
+      await reply(sock, chatJid, `*Status Sesi Aktif Kamu*\n\n${lines.join('\n\n')}`, msg);
+      return true;
+    }
+
+    case 'riwayat':
+    case 'history': {
+      const jobs = listStickerJobs({ userId: user.id, limit: 5 });
+      if (jobs.length === 0) {
+        await reply(
+          sock,
+          chatJid,
+          'Kamu belum memiliki riwayat pembuatan stiker. Kirim gambar, video, atau link TikTok untuk mencoba!',
+          msg
+        );
+        return true;
+      }
+      const lines = jobs.map((j, i) => {
+        const icon = j.status === 'SUCCESS' ? '✅' : j.status === 'FAILED' ? '❌' : '⏳';
+        const dur = j.processingTimeMs != null ? ` (${(j.processingTimeMs / 1000).toFixed(1)}s)` : '';
+        const retryNote = j.canRetry ? ' · _bisa ulangi_' : '';
+        return `${i + 1}. ${icon} *${j.jobId}*${dur}\n   ${j.inputType} → ${j.outputType} · ${j.status}${retryNote}`;
+      });
+      await reply(
+        sock,
+        chatJid,
+        `*5 Riwayat Stiker Terakhir Kamu*\n\n${lines.join('\n\n')}\n\nJika ada proses gagal terbaru, ketik *ulangi* untuk mencoba lagi.`,
+        msg
+      );
+      return true;
+    }
+
+    case 'ulangi':
+    case 'retry': {
+      if (onRetryJob) {
+        const retried = await onRetryJob({ sock, msg, chatJid, senderJid, user });
+        if (retried) return true;
+      }
+      const retryable = getRetryableFailedJobForUser(user.id);
+      if (!retryable) {
+        await reply(
+          sock,
+          chatJid,
+          'ℹ️ Tidak ditemukan proses gagal terbaru yang masih memiliki media sumber untuk diulang. Silakan kirim ulang medianya ya.',
+          msg
+        );
+      }
+      return true;
+    }
+
+    case 'potong': {
+      const parsedTrim = parseTrimRange(argsText, cfg.maxStickerDuration);
+      if (!parsedTrim.ok) {
+        await reply(sock, chatJid, `⚠️ ${parsedTrim.error}`, msg);
+        return true;
+      }
+      const quotedId = msg.message?.extendedTextMessage?.contextInfo?.stanzaId || null;
+      const targetSession = sessionManager.findCustomizableSession(senderJid, chatJid, quotedId);
+      if (!targetSession) {
+        await reply(
+          sock,
+          chatJid,
+          'ℹ️ Belum ada video aktif yang siap dipotong. Kirim video terlebih dahulu, lalu ketik *potong 00:02-00:05* sebelum memilih hasil stiker.',
+          msg
+        );
+        return true;
+      }
+      if (targetSession.inputMediaType === 'image' || targetSession.inputMediaType === 'url_image') {
+        await reply(sock, chatJid, 'ℹ️ Pemotongan durasi hanya berlaku untuk input video.', msg);
+        return true;
+      }
+      sessionManager.updateMediaSession(targetSession.sessionId, {
+        trimStart: parsedTrim.startSeconds,
+        trimEnd: parsedTrim.endSeconds,
+        refreshTtl: true,
+      });
+      await reply(
+        sock,
+        chatJid,
+        `✂️ Potongan video diatur ke *${parsedTrim.formatted}* (${(parsedTrim.endSeconds - parsedTrim.startSeconds).toFixed(1)} detik).\nSekarang balas angka *1*, *2*, atau *3* untuk melanjutkan proses!`,
+        msg
+      );
+      return true;
+    }
+
+    case 'crop': {
+      const crop = parseCropArg(argsText);
+      if (!crop) {
+        await reply(
+          sock,
+          chatJid,
+          'Format: *crop <fit|fill|center>*\n• *fit* — Gambar/video utuh dengan ruang transparan\n• *fill* — Penuh satu kotak stiker 512×512\n• *center* — Potong tepat di bagian tengah',
+          msg
+        );
+        return true;
+      }
+      updateStickerUserSettings(user.id, { preferredCrop: crop });
+      const active = sessionManager.findCustomizableSession(senderJid, chatJid, null);
+      if (active) {
+        sessionManager.updateMediaSession(active.sessionId, { cropMode: crop, refreshTtl: true });
+      }
+      await reply(
+        sock,
+        chatJid,
+        `🖼️ Mode crop diatur ke *${crop}*${active ? ' (diterapkan ke sesi aktif kamu juga)' : ' sebagai setelan utamamu'}.`,
+        msg
+      );
+      return true;
+    }
+
+    case 'kualitas':
+    case 'quality': {
+      const quality = parseQualityArg(argsText);
+      if (!quality) {
+        await reply(
+          sock,
+          chatJid,
+          'Format: *kualitas <small|balanced|high>*\n• *small* — Ukuran file ringan & cepat\n• *balanced* — Seimbang antara kejernihan & ukuran\n• *high* — Kualitas visual & audio paling tajam',
+          msg
+        );
+        return true;
+      }
+      updateStickerUserSettings(user.id, { preferredQuality: quality });
+      const active = sessionManager.findCustomizableSession(senderJid, chatJid, null);
+      if (active) {
+        sessionManager.updateMediaSession(active.sessionId, { qualityPreset: quality, refreshTtl: true });
+      }
+      await reply(
+        sock,
+        chatJid,
+        `✨ Kualitas stiker diatur ke *${quality}*${active ? ' (diterapkan ke sesi aktif kamu juga)' : ' sebagai setelan utamamu'}.`,
+        msg
+      );
+      return true;
+    }
+
+    case 'status': {
       const waStatus = whatsappManager.getStatus(false);
       const mediaCaps = await probeMediaCapabilities();
       const compat = getSoundStickerCompatibility(cfg.soundStickersEnabled, cfg.soundStickerAllowFallback);
       const uptime = whatsappManager.getUptimeSeconds();
       const mins = Math.floor(uptime / 60);
       const secs = uptime % 60;
+      const settings = getStickerUserSettings(user.id);
       const soundLabel =
         compat.activeMode === 'native_field_134'
           ? 'Native Field 134 Siap (Single Message)'
@@ -130,17 +318,16 @@ export async function handleBotCommand(params: {
       const text =
         `*STATUS ${cfg.botName}*\n\n` +
         `• WhatsApp: ${waStatus.connectionState.toUpperCase()}\n` +
-        `• Server: Aktif\n` +
         `• Media Engine: ${mediaCaps.ffmpegAvailable && mediaCaps.libopus ? 'Siap (FFmpeg + Opus + Sharp)' : 'Terbatas'}\n` +
-        `• Uptime: ${mins}m ${secs}s\n` +
-        `• Proses Aktif: ${sessionManager.getProcessingCount()}\n` +
         `• Sound Sticker: ${soundLabel}\n` +
-        `• Versi: v${appConfig.appVersion} (Baileys ${compat.baileysVersion})`;
+        `• Proses Aktif: ${sessionManager.getProcessingCount()}\n` +
+        `• Setelanmu: Crop ${settings.preferredCrop} · Kualitas ${settings.preferredQuality}\n` +
+        `• Uptime: ${mins}m ${secs}s · Versi v${appConfig.appVersion}`;
       await reply(sock, chatJid, text, msg);
       return true;
     }
 
-    case '!info': {
+    case 'info': {
       const rendered = renderTemplatePlaceholders(
         `*${cfg.botName}* (v${appConfig.appVersion})\n\n${cfg.description}\n\n${cfg.infoText}\n\n_${cfg.footer}_`,
         {
@@ -154,43 +341,46 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!help': {
+    case 'help': {
       const text =
-        `*Daftar Command ${cfg.botName}*\n\n` +
-        `• !menu — Menu utama\n` +
-        `• !stiker — Panduan stiker gambar/video/TikTok\n` +
-        `• !sound — Panduan sound sticker\n` +
-        `• !status — Status server & engine\n` +
-        `• !batal — Batalkan sesi aktif\n` +
-        `• !info — Informasi bot\n` +
-        `• !bug — Buat laporan bug\n` +
-        `• !myreports — Lihat laporan bug kamu\n` +
-        `• !report [bugID] — Cek detail laporan\n` +
-        `• !startinfo — Aktifkan pengumuman\n` +
-        `• !stopinfo — Nonaktifkan pengumuman\n` +
-        `• !admin — Menu khusus administrator`;
+        `*Panduan Lengkap ${cfg.botName} v${appConfig.appVersion}*\n\n` +
+        `Semua perintah di bawah bisa dikirim *dengan atau tanpa* tanda seru (*!*) atau titik (*.*):\n\n` +
+        `• *menu* — Menu utama bot\n` +
+        `• *stiker* — Panduan stiker gambar/video/link\n` +
+        `• *sound* — Panduan sound sticker & ganti audio\n` +
+        `• *potong <awal-akhir>* — Potong durasi video (cth: potong 00:02-00:05)\n` +
+        `• *crop <fit|fill|center>* — Mode pemotongan frame\n` +
+        `• *kualitas <small|balanced|high>* — Preset kualitas stiker\n` +
+        `• *progress* — Cek status sesi aktif\n` +
+        `• *riwayat* — Lihat 5 proses terakhir\n` +
+        `• *ulangi* — Ulangi proses gagal terakhir\n` +
+        `• *batal* — Batalkan sesi aktif\n` +
+        `• *bug [keluhan]* — Laporkan kendala\n` +
+        `• *myreports* — Cek laporan bug milikmu\n` +
+        `• *startinfo* / *stopinfo* — Atur pengumuman bot\n` +
+        `• *!admin* — Menu khusus administrator`;
       await reply(sock, chatJid, text, msg);
       return true;
     }
 
-    case '!startinfo': {
+    case 'startinfo': {
       setAnnouncementOptIn(senderJid, true);
       await reply(sock, chatJid, '✅ Penerimaan pengumuman bot telah diaktifkan kembali.', msg);
       return true;
     }
 
-    case '!stopinfo': {
+    case 'stopinfo': {
       setAnnouncementOptIn(senderJid, false);
       await reply(
         sock,
         chatJid,
-        '🔕 Kamu tidak akan menerima pengumuman broadcast lagi. Ketik *!startinfo* kapan saja untuk mengaktifkan kembali.',
+        '🔕 Kamu tidak akan menerima pengumuman broadcast lagi. Ketik *startinfo* kapan saja untuk mengaktifkan kembali.',
         msg
       );
       return true;
     }
 
-    case '!bug': {
+    case 'bug': {
       if (argsText.length >= 5) {
         const created = await createBugReport({
           userId: user.id,
@@ -209,13 +399,12 @@ export async function handleBotCommand(params: {
 
       const guide =
         `Ada kendala saat menggunakan *${cfg.botName}*?\n\n` +
-        `Silakan jelaskan masalah yang kamu alami pada *pesan berikutnya* (atau ketik *!batal* untuk membatalkan).\n\n` +
+        `Silakan jelaskan masalah yang kamu alami pada *pesan berikutnya* (atau ketik *batal* untuk membatalkan).\n\n` +
         `Contoh kendala:\n` +
         `• Video gagal diproses\n` +
-        `• Link TikTok tidak terbaca\n` +
+        `• Link tidak terbaca\n` +
         `• Stiker tidak terkirim\n` +
-        `• Sound sticker tidak mengeluarkan suara\n` +
-        `• Proses terlalu lama`;
+        `• Sound sticker tidak mengeluarkan suara`;
       const sent = await reply(sock, chatJid, guide, msg);
       sessionManager.set({
         userJid: senderJid,
@@ -226,20 +415,20 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!bugreport': {
+    case 'bugreport': {
       await reply(
         sock,
         chatJid,
-        `*Panduan Laporan Masalah*\n\nKetik *!bug* lalu jelaskan kendala kamu di pesan berikutnya, atau langsung tulis *!bug [penjelasan masalah]*.\nGunakan *!myreports* untuk memantau status laporanmu.`,
+        `*Panduan Laporan Masalah*\n\nKetik *bug* lalu jelaskan kendala kamu di pesan berikutnya, atau langsung tulis *bug [penjelasan masalah]*.\nGunakan *myreports* untuk memantau status laporanmu.`,
         msg
       );
       return true;
     }
 
-    case '!myreports': {
+    case 'myreports': {
       const reports = listBugReports({ userId: user.id, limit: 10 });
       if (reports.length === 0) {
-        await reply(sock, chatJid, 'Kamu belum memiliki laporan bug. Ketik *!bug* jika menemukan kendala.', msg);
+        await reply(sock, chatJid, 'Kamu belum memiliki laporan bug. Ketik *bug* jika menemukan kendala.', msg);
         return true;
       }
       const lines = reports.map(
@@ -249,12 +438,12 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!report': {
+    case 'report': {
       if (!argsText) {
         await reply(
           sock,
           chatJid,
-          `Gunakan *!report [bugID]* untuk melihat detail laporan, atau ketik *!bug* untuk membuat laporan baru.`,
+          `Gunakan *report [bugID]* untuk melihat detail laporan, atau ketik *bug* untuk membuat laporan baru.`,
           msg
         );
         return true;
@@ -264,8 +453,7 @@ export async function handleBotCommand(params: {
         await reply(sock, chatJid, `Laporan dengan ID *${argsText}* tidak ditemukan.`, msg);
         return true;
       }
-      const isAdminUser = Boolean(findAdminByJidOrPhone(senderJid));
-      if (!isAdminUser && report.userId !== user.id) {
+      if (!isVerifiedAdmin && report.userId !== user.id) {
         await reply(sock, chatJid, 'Kamu tidak memiliki akses untuk melihat laporan tersebut.', msg);
         return true;
       }
@@ -284,9 +472,21 @@ export async function handleBotCommand(params: {
       break;
   }
 
-  // Admin Commands below — strict JID validation
+  // Admin Commands — strict JID & RBAC verification
   const admin = findAdminByJidOrPhone(senderJid);
   if (!admin) {
+    if (parsed.isAdminCommand && parsed.prefixUsed !== '') {
+      recordAuditLog({
+        actorJid: senderJid,
+        actorPhone: user.phone,
+        action: `UNAUTHORIZED_CMD_${cmd.toUpperCase()}`,
+        target: argsText || '-',
+        result: 'DENIED',
+        details: 'Non-admin attempted admin command',
+      });
+      await reply(sock, chatJid, '⛔ Perintah ini hanya tersedia untuk Administrator.', msg);
+      return true;
+    }
     return false;
   }
 
@@ -305,7 +505,7 @@ export async function handleBotCommand(params: {
   };
 
   switch (cmd) {
-    case '!admin': {
+    case 'admin': {
       const sections: string[] = [`*ADMIN MENU (${admin.role})*`];
       if (hasPermission(senderJid, 'MANAGE_ADMINS')) {
         sections.push(
@@ -340,7 +540,8 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!adminlist': {
+    case 'adminlist': {
+      if (!(await checkPerm('MANAGE_ADMINS', 'CMD_ADMIN_LIST'))) return true;
       const admins = listAdmins();
       const lines = admins.map(
         (a, i) => `${i + 1}. *${a.role}* · ${a.phone}${a.pushName ? ` (${a.pushName})` : ''} · ${a.isActive ? 'Aktif' : 'Nonaktif'}`
@@ -349,7 +550,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!addadmin': {
+    case 'addadmin': {
       if (!(await checkPerm('MANAGE_ADMINS', 'CMD_ADD_ADMIN'))) return true;
       if (!argsText) {
         await reply(sock, chatJid, 'Format: *!addadmin [nomor]* (contoh: !addadmin 6281234567890)', msg);
@@ -371,7 +572,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!removeadmin': {
+    case 'removeadmin': {
       if (!(await checkPerm('MANAGE_ADMINS', 'CMD_REMOVE_ADMIN'))) return true;
       if (!argsText) {
         await reply(sock, chatJid, 'Format: *!removeadmin [nomor]*', msg);
@@ -394,7 +595,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!admininfo': {
+    case 'admininfo': {
       if (!(await checkPerm('MANAGE_ADMINS', 'CMD_ADMIN_INFO'))) return true;
       const target = findAdminByJidOrPhone(argsText);
       if (!target) {
@@ -410,7 +611,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!permissions': {
+    case 'permissions': {
       if (!(await checkPerm('MANAGE_ADMINS', 'CMD_PERMISSIONS'))) return true;
       const target = findAdminByJidOrPhone(argsText);
       if (!target) {
@@ -426,7 +627,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!setpermission': {
+    case 'setpermission': {
       if (!(await checkPerm('MANAGE_ADMINS', 'CMD_SET_PERMISSION'))) return true;
       const [phoneArg, permsRaw] = argsText.split(/\s+/, 2);
       if (!phoneArg || !permsRaw) {
@@ -459,7 +660,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!config': {
+    case 'config': {
       if (!hasPermission(senderJid, 'MANAGE_BOT_CONFIG') && !hasPermission(senderJid, 'MANAGE_WELCOME')) {
         await checkPerm('MANAGE_BOT_CONFIG', 'CMD_CONFIG');
         return true;
@@ -467,13 +668,13 @@ export async function handleBotCommand(params: {
       await reply(
         sock,
         chatJid,
-        `*Konfigurasi Bot*\n• Nama: ${cfg.botName}\n• Bahasa: ${cfg.language}\n• Gaya: ${cfg.communicationStyle}\n• Sound Stickers Native: ${cfg.soundStickersEnabled ? 'ON' : 'OFF'}\n• Fallback Manual: ${cfg.soundStickerAllowFallback ? 'ON' : 'OFF (Strict Native)'}\n• Maintenance: ${cfg.maintenanceMode ? 'ON' : 'OFF'}\n• Retensi: ${cfg.retentionDays} hari\n• Footer: ${cfg.footer}`,
+        `*Konfigurasi Bot v${appConfig.appVersion}*\n• Nama: ${cfg.botName}\n• Bahasa: ${cfg.language}\n• Konfirmasi Media: ${cfg.mediaConfirmationEnabled ? 'ON' : 'OFF'}\n• Sound Stickers Native: ${cfg.soundStickersEnabled ? 'ON' : 'OFF'}\n• Fallback Manual: ${cfg.soundStickerAllowFallback ? 'ON' : 'OFF (Strict Native)'}\n• Batas Concurrent/User: ${cfg.maxConcurrentJobsPerUser} · Cooldown: ${cfg.cooldownSeconds}s\n• Timeout Sesi: ${Math.round(cfg.sessionTtlSeconds / 60)} menit\n• Maintenance: ${cfg.maintenanceMode ? 'ON' : 'OFF'}`,
         msg
       );
       return true;
     }
 
-    case '!setname': {
+    case 'setname': {
       if (!(await checkPerm('MANAGE_BOT_CONFIG', 'CMD_SET_NAME'))) return true;
       if (!argsText) {
         await reply(sock, chatJid, 'Format: *!setname [nama bot]*', msg);
@@ -491,7 +692,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!setwelcome': {
+    case 'setwelcome': {
       if (!(await checkPerm('MANAGE_WELCOME', 'CMD_SET_WELCOME'))) return true;
       if (!argsText) {
         await reply(
@@ -514,7 +715,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!resetwelcome': {
+    case 'resetwelcome': {
       if (!(await checkPerm('MANAGE_WELCOME', 'CMD_RESET_WELCOME'))) return true;
       resetWelcomeMessage();
       recordAuditLog({
@@ -528,7 +729,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!setdescription': {
+    case 'setdescription': {
       if (!(await checkPerm('MANAGE_BOT_CONFIG', 'CMD_SET_DESCRIPTION'))) return true;
       if (!argsText) {
         await reply(sock, chatJid, 'Format: *!setdescription [deskripsi]*', msg);
@@ -539,7 +740,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!setfooter': {
+    case 'setfooter': {
       if (!(await checkPerm('MANAGE_BOT_CONFIG', 'CMD_SET_FOOTER'))) return true;
       if (!argsText) {
         await reply(sock, chatJid, 'Format: *!setfooter [teks]*', msg);
@@ -550,7 +751,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!setlanguage': {
+    case 'setlanguage': {
       if (!(await checkPerm('MANAGE_BOT_CONFIG', 'CMD_SET_LANGUAGE'))) return true;
       const lang = argsText.toLowerCase();
       if (lang !== 'id' && lang !== 'en') {
@@ -562,12 +763,12 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!users':
-    case '!activeusers':
-    case '!newusers': {
+    case 'users':
+    case 'activeusers':
+    case 'newusers': {
       if (!(await checkPerm('VIEW_USERS', 'CMD_LIST_USERS'))) return true;
       const page = Math.max(1, Number.parseInt(argsText, 10) || 1);
-      const filter = cmd === '!activeusers' ? 'active' : cmd === '!newusers' ? 'new' : 'all';
+      const filter = cmd === 'activeusers' ? 'active' : cmd === 'newusers' ? 'new' : 'all';
       const data = listUsers({ filter, page, pageSize: 8 });
       const stats = getUserStatistics();
       const header =
@@ -600,7 +801,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!searchuser': {
+    case 'searchuser': {
       if (!(await checkPerm('VIEW_USERS', 'CMD_SEARCH_USER'))) return true;
       if (!argsText) {
         await reply(sock, chatJid, 'Format: *!searchuser [nomor/nama]*', msg);
@@ -618,7 +819,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!user': {
+    case 'user': {
       if (!(await checkPerm('VIEW_USERS', 'CMD_USER_DETAIL'))) return true;
       if (!argsText) {
         await reply(sock, chatJid, 'Format: *!user [nomor]*', msg);
@@ -650,7 +851,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!stats': {
+    case 'stats': {
       if (!(await checkPerm('VIEW_STATISTICS', 'CMD_STATS'))) return true;
       const s = getUserStatistics();
       await reply(
@@ -672,7 +873,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!topuser': {
+    case 'topuser': {
       if (!(await checkPerm('VIEW_STATISTICS', 'CMD_TOP_USER'))) return true;
       const top = listUsers({ sort: 'total_usage', order: 'desc', page: 1, pageSize: 10 });
       if (top.users.length === 0) {
@@ -686,7 +887,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!broadcasthelp': {
+    case 'broadcasthelp': {
       if (!(await checkPerm('SEND_BROADCAST', 'CMD_BROADCAST_HELP'))) return true;
       await reply(
         sock,
@@ -697,7 +898,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!broadcast': {
+    case 'broadcast': {
       if (!(await checkPerm('SEND_BROADCAST', 'CMD_BROADCAST'))) return true;
       if (!argsText) {
         await reply(sock, chatJid, 'Format: *!broadcast [pesan pengumuman]*', msg);
@@ -731,7 +932,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!broadcastpreview': {
+    case 'broadcastpreview': {
       if (!(await checkPerm('SEND_BROADCAST', 'CMD_BROADCAST_PREVIEW'))) return true;
       const latest = listBroadcasts(1)[0];
       if (!latest) {
@@ -747,7 +948,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!broadcaststats': {
+    case 'broadcaststats': {
       if (!(await checkPerm('SEND_BROADCAST', 'CMD_BROADCAST_STATS'))) return true;
       const latest = listBroadcasts(1)[0];
       if (!latest) {
@@ -764,7 +965,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!broadcastcancel': {
+    case 'broadcastcancel': {
       if (!(await checkPerm('SEND_BROADCAST', 'CMD_BROADCAST_CANCEL'))) return true;
       const latest = listBroadcasts(5).find((b) =>
         ['PENDING_CONFIRMATION', 'QUEUED', 'SENDING'].includes(b.status)
@@ -778,7 +979,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!buglist': {
+    case 'buglist': {
       if (!(await checkPerm('VIEW_BUG_REPORTS', 'CMD_BUG_LIST'))) return true;
       const bugs = listBugReports({ limit: 10 });
       if (bugs.length === 0) {
@@ -792,7 +993,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!bugdetail': {
+    case 'bugdetail': {
       if (!(await checkPerm('VIEW_BUG_REPORTS', 'CMD_BUG_DETAIL'))) return true;
       const bug = getBugReportById(argsText);
       if (!bug) {
@@ -810,14 +1011,14 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!bugreview':
-    case '!bugresolve': {
+    case 'bugreview':
+    case 'bugresolve': {
       if (!(await checkPerm('MANAGE_BUG_REPORTS', 'CMD_BUG_STATUS'))) return true;
       if (!argsText) {
-        await reply(sock, chatJid, `Format: *${cmd} [bugID]*`, msg);
+        await reply(sock, chatJid, `Format: *!${cmd} [bugID]*`, msg);
         return true;
       }
-      const nextStatus = cmd === '!bugresolve' ? 'RESOLVED' : 'REVIEWING';
+      const nextStatus = cmd === 'bugresolve' ? 'RESOLVED' : 'REVIEWING';
       const updated = updateBugReport({ bugId: argsText, status: nextStatus });
       if (!updated) {
         await reply(sock, chatJid, 'Laporan bug tidak ditemukan.', msg);
@@ -834,7 +1035,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!bugnote': {
+    case 'bugnote': {
       if (!(await checkPerm('MANAGE_BUG_REPORTS', 'CMD_BUG_NOTE'))) return true;
       const spaceIdx = argsText.search(/\s/);
       if (spaceIdx === -1) {
@@ -852,7 +1053,7 @@ export async function handleBotCommand(params: {
       return true;
     }
 
-    case '!bugstats': {
+    case 'bugstats': {
       if (!(await checkPerm('VIEW_BUG_REPORTS', 'CMD_BUG_STATS'))) return true;
       const bs = getBugStats();
       await reply(

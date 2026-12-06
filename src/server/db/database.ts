@@ -29,6 +29,13 @@ export function getDb(): Database.Database {
   return db;
 }
 
+function ensureColumn(db: Database.Database, tableName: string, columnName: string, definition: string): void {
+  const cols = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === columnName)) {
+    db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${definition}`);
+  }
+}
+
 function initializeSchema(db: Database.Database): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
@@ -70,10 +77,13 @@ function initializeSchema(db: Database.Database): void {
 
     CREATE TABLE IF NOT EXISTS sticker_jobs (
       job_id TEXT PRIMARY KEY,
+      session_id TEXT,
       user_id TEXT NOT NULL,
       input_type TEXT NOT NULL,
       source_type TEXT NOT NULL,
+      source_platform TEXT,
       output_type TEXT NOT NULL,
+      audio_mode TEXT DEFAULT 'none',
       sound_enabled INTEGER NOT NULL DEFAULT 0,
       sound_mode TEXT NOT NULL DEFAULT 'none',
       input_file_size INTEGER,
@@ -86,6 +96,11 @@ function initializeSchema(db: Database.Database): void {
       error_code TEXT,
       error_message TEXT,
       preview_path TEXT,
+      retry_media_path TEXT,
+      retry_audio_path TEXT,
+      trim_range TEXT,
+      crop_mode TEXT,
+      quality_preset TEXT,
       created_at TEXT NOT NULL,
       completed_at TEXT,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -93,6 +108,93 @@ function initializeSchema(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_jobs_user ON sticker_jobs(user_id);
     CREATE INDEX IF NOT EXISTS idx_jobs_status ON sticker_jobs(status);
     CREATE INDEX IF NOT EXISTS idx_jobs_created ON sticker_jobs(created_at);
+
+    CREATE TABLE IF NOT EXISTS media_sessions (
+      session_id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      user_jid TEXT NOT NULL,
+      chat_jid TEXT NOT NULL,
+      original_message_id TEXT,
+      prompt_message_id TEXT,
+      input_media_type TEXT NOT NULL,
+      source_platform TEXT NOT NULL DEFAULT 'whatsapp',
+      source_url TEXT,
+      session_state TEXT NOT NULL,
+      selected_mode TEXT,
+      media_path TEXT,
+      audio_path TEXT,
+      audio_source TEXT NOT NULL DEFAULT 'none',
+      replacement_enabled INTEGER NOT NULL DEFAULT 0,
+      has_original_audio INTEGER NOT NULL DEFAULT 0,
+      trim_start REAL,
+      trim_end REAL,
+      crop_mode TEXT NOT NULL DEFAULT 'FIT',
+      quality_preset TEXT NOT NULL DEFAULT 'BALANCED',
+      job_id TEXT,
+      media_size INTEGER,
+      duration_seconds REAL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_sessions_user_chat ON media_sessions(user_jid, chat_jid, session_state);
+    CREATE INDEX IF NOT EXISTS idx_sessions_expires ON media_sessions(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_sessions_orig_msg ON media_sessions(original_message_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_prompt_msg ON media_sessions(prompt_message_id);
+
+    CREATE TABLE IF NOT EXISTS media_jobs (
+      job_id TEXT PRIMARY KEY,
+      session_id TEXT,
+      user_id TEXT NOT NULL,
+      input_type TEXT NOT NULL,
+      source_platform TEXT NOT NULL,
+      output_type TEXT NOT NULL,
+      audio_mode TEXT NOT NULL DEFAULT 'none',
+      processing_status TEXT NOT NULL,
+      processing_duration INTEGER,
+      error_code TEXT,
+      created_at TEXT NOT NULL,
+      completed_at TEXT,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_media_jobs_user ON media_jobs(user_id);
+    CREATE INDEX IF NOT EXISTS idx_media_jobs_status ON media_jobs(processing_status);
+
+    CREATE TABLE IF NOT EXISTS provider_status (
+      provider TEXT PRIMARY KEY,
+      display_name TEXT NOT NULL,
+      capability TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      supported_features TEXT NOT NULL,
+      notes TEXT NOT NULL DEFAULT '',
+      last_checked TEXT,
+      last_success TEXT,
+      last_error TEXT,
+      success_count INTEGER NOT NULL DEFAULT 0,
+      error_count INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS sticker_user_settings (
+      user_id TEXT PRIMARY KEY,
+      preferred_quality TEXT NOT NULL DEFAULT 'BALANCED',
+      preferred_crop TEXT NOT NULL DEFAULT 'FIT',
+      announcement_opt_in INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS native_engine_telemetry (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      last_success_at TEXT,
+      last_success_job_id TEXT,
+      last_failure_at TEXT,
+      last_failure_reason TEXT,
+      last_failure_job_id TEXT,
+      last_test_at TEXT,
+      last_test_ok INTEGER,
+      last_test_details TEXT
+    );
 
     CREATE TABLE IF NOT EXISTS broadcasts (
       broadcast_id TEXT PRIMARY KEY,
@@ -150,7 +252,21 @@ function initializeSchema(db: Database.Database): void {
       language TEXT NOT NULL DEFAULT 'id',
       communication_style TEXT NOT NULL DEFAULT 'friendly',
       sound_stickers_enabled INTEGER NOT NULL DEFAULT 1,
+      sound_sticker_native_only INTEGER NOT NULL DEFAULT 1,
       sound_sticker_allow_fallback INTEGER NOT NULL DEFAULT 0,
+      media_confirmation_enabled INTEGER NOT NULL DEFAULT 1,
+      default_video_mode TEXT NOT NULL DEFAULT 'sound_sticker_original',
+      default_image_mode TEXT NOT NULL DEFAULT 'static_sticker',
+      session_ttl_seconds INTEGER NOT NULL DEFAULT 900,
+      max_video_size_mb INTEGER NOT NULL DEFAULT 50,
+      max_image_size_mb INTEGER NOT NULL DEFAULT 15,
+      max_audio_size_mb INTEGER NOT NULL DEFAULT 15,
+      max_sticker_duration INTEGER NOT NULL DEFAULT 10,
+      max_concurrent_jobs_per_user INTEGER NOT NULL DEFAULT 2,
+      cooldown_seconds INTEGER NOT NULL DEFAULT 3,
+      max_queue_size INTEGER NOT NULL DEFAULT 20,
+      default_crop_mode TEXT NOT NULL DEFAULT 'FIT',
+      default_quality_preset TEXT NOT NULL DEFAULT 'BALANCED',
       maintenance_mode INTEGER NOT NULL DEFAULT 0,
       retention_days INTEGER NOT NULL DEFAULT 14,
       updated_at TEXT NOT NULL
@@ -177,13 +293,39 @@ function initializeSchema(db: Database.Database): void {
     );
   `);
 
-  const botConfigCols = db.prepare('PRAGMA table_info(bot_config)').all() as Array<{ name: string }>;
-  if (!botConfigCols.some((c) => c.name === 'sound_sticker_allow_fallback')) {
-    db.exec('ALTER TABLE bot_config ADD COLUMN sound_sticker_allow_fallback INTEGER NOT NULL DEFAULT 0');
-    if (appConfig.soundStickersEnabled) {
-      db.exec('UPDATE bot_config SET sound_stickers_enabled = 1 WHERE id = 1');
-    }
-  }
+  // Safe idempotent v1.1.x -> v1.2.0 migrations for pre-existing tables
+  ensureColumn(db, 'bot_config', 'sound_sticker_allow_fallback', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'bot_config', 'sound_sticker_native_only', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn(db, 'bot_config', 'media_confirmation_enabled', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn(db, 'bot_config', 'default_video_mode', "TEXT NOT NULL DEFAULT 'sound_sticker_original'");
+  ensureColumn(db, 'bot_config', 'default_image_mode', "TEXT NOT NULL DEFAULT 'static_sticker'");
+  ensureColumn(db, 'bot_config', 'session_ttl_seconds', `INTEGER NOT NULL DEFAULT ${appConfig.sessionTtlSeconds}`);
+  ensureColumn(db, 'bot_config', 'max_video_size_mb', `INTEGER NOT NULL DEFAULT ${appConfig.maxVideoSizeMb}`);
+  ensureColumn(db, 'bot_config', 'max_image_size_mb', `INTEGER NOT NULL DEFAULT ${appConfig.maxImageSizeMb}`);
+  ensureColumn(db, 'bot_config', 'max_audio_size_mb', `INTEGER NOT NULL DEFAULT ${appConfig.maxAudioSizeMb}`);
+  ensureColumn(db, 'bot_config', 'max_sticker_duration', `INTEGER NOT NULL DEFAULT ${appConfig.soundStickerAudioMaxSeconds}`);
+  ensureColumn(
+    db,
+    'bot_config',
+    'max_concurrent_jobs_per_user',
+    `INTEGER NOT NULL DEFAULT ${appConfig.maxConcurrentJobsPerUser}`
+  );
+  ensureColumn(db, 'bot_config', 'cooldown_seconds', `INTEGER NOT NULL DEFAULT ${appConfig.cooldownSeconds}`);
+  ensureColumn(db, 'bot_config', 'max_queue_size', `INTEGER NOT NULL DEFAULT ${appConfig.maxQueueSize}`);
+  ensureColumn(db, 'bot_config', 'default_crop_mode', "TEXT NOT NULL DEFAULT 'FIT'");
+  ensureColumn(db, 'bot_config', 'default_quality_preset', "TEXT NOT NULL DEFAULT 'BALANCED'");
+
+  ensureColumn(db, 'sticker_jobs', 'session_id', 'TEXT');
+  ensureColumn(db, 'sticker_jobs', 'source_platform', 'TEXT');
+  ensureColumn(db, 'sticker_jobs', 'audio_mode', "TEXT DEFAULT 'none'");
+  ensureColumn(db, 'sticker_jobs', 'retry_media_path', 'TEXT');
+  ensureColumn(db, 'sticker_jobs', 'retry_audio_path', 'TEXT');
+  ensureColumn(db, 'sticker_jobs', 'trim_range', 'TEXT');
+  ensureColumn(db, 'sticker_jobs', 'crop_mode', 'TEXT');
+  ensureColumn(db, 'sticker_jobs', 'quality_preset', 'TEXT');
+
+  // Ensure singleton telemetry row exists
+  db.prepare(`INSERT OR IGNORE INTO native_engine_telemetry (id) VALUES (1)`).run();
 }
 
 export async function createDatabaseBackup(): Promise<{ filename: string; path: string; sizeBytes: number }> {
@@ -222,27 +364,65 @@ export function getStorageStats(): { dataDir: string; writable: boolean; dbSizeB
   };
 }
 
+function safeUnlinkConfined(filePath: string | null | undefined, allowedDirs: string[]): boolean {
+  if (!filePath) return false;
+  const resolved = path.resolve(filePath);
+  const allowed = allowedDirs.some((dir) => resolved.startsWith(path.resolve(dir) + path.sep));
+  if (!allowed || !fs.existsSync(resolved)) return false;
+  try {
+    fs.unlinkSync(resolved);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function runRetentionCleanup(retentionDays: number): { deletedJobs: number; deletedPreviews: number } {
   const db = getDb();
   const cutoff = new Date(Date.now() - Math.max(1, retentionDays) * 24 * 60 * 60 * 1000).toISOString();
-  const oldPreviews = db
-    .prepare('SELECT preview_path FROM sticker_jobs WHERE created_at < ? AND preview_path IS NOT NULL')
-    .all(cutoff) as Array<{ preview_path: string }>;
+  const oldJobs = db
+    .prepare(
+      'SELECT preview_path, retry_media_path, retry_audio_path FROM sticker_jobs WHERE created_at < ?'
+    )
+    .all(cutoff) as Array<{
+    preview_path: string | null;
+    retry_media_path: string | null;
+    retry_audio_path: string | null;
+  }>;
 
   let deletedPreviews = 0;
-  const resolvedBase = path.resolve(appConfig.stickerPreviewDir);
-  for (const row of oldPreviews) {
-    const full = path.resolve(appConfig.stickerPreviewDir, path.basename(row.preview_path));
-    if (full.startsWith(resolvedBase + path.sep) && fs.existsSync(full)) {
-      try {
-        fs.unlinkSync(full);
-        deletedPreviews++;
-      } catch {
-        // Ignore cleanup race
+  const resolvedPreviewBase = path.resolve(appConfig.stickerPreviewDir);
+  for (const row of oldJobs) {
+    if (row.preview_path) {
+      const full = path.resolve(appConfig.stickerPreviewDir, path.basename(row.preview_path));
+      if (full.startsWith(resolvedPreviewBase + path.sep) && fs.existsSync(full)) {
+        try {
+          fs.unlinkSync(full);
+          deletedPreviews++;
+        } catch {
+          // Ignore cleanup race
+        }
       }
     }
+    safeUnlinkConfined(row.retry_media_path, [appConfig.retryMediaDir, appConfig.tempDir]);
+    safeUnlinkConfined(row.retry_audio_path, [appConfig.retryMediaDir, appConfig.tempDir]);
   }
 
+  // Clean up old terminal media_sessions beyond retention
+  const oldSessions = db
+    .prepare(
+      "SELECT media_path, audio_path FROM media_sessions WHERE updated_at < ? AND session_state IN ('COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED')"
+    )
+    .all(cutoff) as Array<{ media_path: string | null; audio_path: string | null }>;
+  for (const s of oldSessions) {
+    safeUnlinkConfined(s.media_path, [appConfig.tempDir, appConfig.retryMediaDir]);
+    safeUnlinkConfined(s.audio_path, [appConfig.tempDir, appConfig.retryMediaDir]);
+  }
+  db.prepare(
+    "DELETE FROM media_sessions WHERE updated_at < ? AND session_state IN ('COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED')"
+  ).run(cutoff);
+
+  db.prepare('DELETE FROM media_jobs WHERE created_at < ?').run(cutoff);
   const res = db.prepare('DELETE FROM sticker_jobs WHERE created_at < ?').run(cutoff);
   return { deletedJobs: res.changes, deletedPreviews };
 }

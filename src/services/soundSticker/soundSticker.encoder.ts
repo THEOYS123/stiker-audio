@@ -4,7 +4,9 @@ import {
   imageToAnimatedWebp,
   videoToAnimatedWebp,
 } from '../../server/media/mediaProcessor';
+import type { CropMode, QualityPreset } from '../../shared/types';
 import {
+  SoundStickerEngineError,
   validateOpusAudioBuffer,
   validateWebpStickerBuffer,
 } from './soundSticker.validator';
@@ -13,10 +15,16 @@ export interface EncodeSoundStickerInput {
   inputType: 'video' | 'tiktok' | 'video_audio' | 'image_audio';
   mediaBuffer: Buffer;
   audioBuffer?: Buffer;
+  replaceAudio?: boolean;
   packName: string;
   publisher?: string;
   maxDurationSeconds?: number;
   webpMaxBytes?: number;
+  trimStartSeconds?: number | null;
+  trimEndSeconds?: number | null;
+  cropMode?: CropMode;
+  qualityPreset?: QualityPreset;
+  onStage?: (stage: 'ENCODING_WEBP' | 'ENCODING_AUDIO' | 'VALIDATING') => Promise<void> | void;
 }
 
 export interface EncodedSoundStickerAssets {
@@ -39,6 +47,8 @@ export async function encodeSoundStickerAssets(
   );
   const webpMaxBytes = input.webpMaxBytes ?? appConfig.soundStickerWebpMaxBytes;
   const publisher = input.publisher || 'Sticker Sound Bot';
+  const cropMode = input.cropMode || 'FIT';
+  const qualityPreset = input.qualityPreset || 'BALANCED';
 
   let webpBuffer: Buffer;
   let width = 512;
@@ -48,16 +58,32 @@ export async function encodeSoundStickerAssets(
   let audioMimetype = appConfig.soundStickerAudioMimetype;
 
   if (input.inputType === 'image_audio') {
-    const sourceAudio = input.audioBuffer || input.mediaBuffer;
+    const sourceAudio = input.audioBuffer;
+    if (!sourceAudio || sourceAudio.length === 0) {
+      throw new SoundStickerEngineError(
+        'MISSING_IMAGE_AUDIO',
+        'audio_check',
+        'Audio baru belum tersedia untuk digabungkan dengan gambar.'
+      );
+    }
+
+    await input.onStage?.('ENCODING_AUDIO');
     const opusRes = await audioToOpus(sourceAudio, {
       maxDurationSeconds: maxDuration,
+      trimStartSeconds: input.trimStartSeconds,
+      trimEndSeconds: input.trimEndSeconds,
+      qualityPreset,
     });
     const syncedDuration = Math.min(maxDuration, Math.max(1, Math.ceil(opusRes.durationSeconds)));
+
+    await input.onStage?.('ENCODING_WEBP');
     const imgWebpRes = await imageToAnimatedWebp(input.mediaBuffer, {
       durationSeconds: syncedDuration,
       packName: input.packName,
       publisher,
       maxBytes: webpMaxBytes,
+      cropMode,
+      qualityPreset,
     });
 
     webpBuffer = imgWebpRes.webpBuffer;
@@ -67,8 +93,25 @@ export async function encodeSoundStickerAssets(
     audioMimetype = opusRes.mimetype;
     durationSeconds = opusRes.durationSeconds;
   } else {
+    // STRICT AUDIO ISOLATION:
+    // videoToAnimatedWebp ALWAYS strips audio (-an).
+    // When replaceAudio / video_audio is used, ONLY input.audioBuffer is allowed (never fallback to original video audio).
+    const isReplacement = Boolean(input.replaceAudio || input.inputType === 'video_audio');
+    if (isReplacement && (!input.audioBuffer || input.audioBuffer.length === 0)) {
+      throw new SoundStickerEngineError(
+        'MISSING_REPLACEMENT_AUDIO',
+        'audio_check',
+        'Mode ganti audio memerlukan file audio baru. Audio asli video tidak digunakan.'
+      );
+    }
+
+    await input.onStage?.('ENCODING_WEBP');
     const videoRes = await videoToAnimatedWebp(input.mediaBuffer, {
       durationSeconds: maxDuration,
+      trimStartSeconds: input.trimStartSeconds,
+      trimEndSeconds: input.trimEndSeconds,
+      cropMode,
+      qualityPreset,
       packName: input.packName,
       publisher,
       maxBytes: webpMaxBytes,
@@ -78,8 +121,15 @@ export async function encodeSoundStickerAssets(
       maxDuration,
       Math.max(1, Math.ceil(videoRes.durationSeconds || maxDuration))
     );
-    const opusRes = await audioToOpus(input.audioBuffer || input.mediaBuffer, {
+
+    await input.onStage?.('ENCODING_AUDIO');
+    const audioSourceBuffer = isReplacement ? input.audioBuffer! : input.audioBuffer || input.mediaBuffer;
+    const opusRes = await audioToOpus(audioSourceBuffer, {
       maxDurationSeconds: syncedAudioMax,
+      // Apply trim only when extracting from original video/tiktok; replacement audio plays cleanly from start matched to clip duration
+      trimStartSeconds: isReplacement ? null : input.trimStartSeconds,
+      trimEndSeconds: isReplacement ? null : input.trimEndSeconds,
+      qualityPreset,
     });
 
     webpBuffer = videoRes.webpBuffer;
@@ -90,6 +140,7 @@ export async function encodeSoundStickerAssets(
     durationSeconds = Math.min(videoRes.durationSeconds, opusRes.durationSeconds) || opusRes.durationSeconds;
   }
 
+  await input.onStage?.('VALIDATING');
   await validateWebpStickerBuffer(webpBuffer, {
     maxBytes: webpMaxBytes,
     requireAnimated: true,

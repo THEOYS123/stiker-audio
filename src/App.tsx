@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Bug,
+  Layers,
   LayoutDashboard,
   LogOut,
   Megaphone,
@@ -15,16 +16,18 @@ import { AdminsPanel } from './components/AdminsPanel';
 import { AuthGate } from './components/AuthGate';
 import { BroadcastsPanel } from './components/BroadcastsPanel';
 import { BugsPanel } from './components/BugsPanel';
+import { OperationsPanel } from './components/OperationsPanel';
 import { OverviewPanel } from './components/OverviewPanel';
 import { SettingsPanel } from './components/SettingsPanel';
 import { UsersPanel } from './components/UsersPanel';
 import { ApiError, api } from './lib/api';
 import type { DashboardOverview, StickerJobRecord } from './shared/types';
 
-type TabId = 'overview' | 'users' | 'admins' | 'broadcasts' | 'bugs' | 'settings';
+type TabId = 'overview' | 'operations' | 'users' | 'admins' | 'broadcasts' | 'bugs' | 'settings';
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; icon: React.FC<{ className?: string }> }> = [
   { id: 'overview', label: 'Overview & Pairing', icon: LayoutDashboard },
+  { id: 'operations', label: 'Sessions & Providers', icon: Layers },
   { id: 'users', label: 'User Management', icon: Users },
   { id: 'admins', label: 'Admins & Audit', icon: Shield },
   { id: 'broadcasts', label: 'Announcements', icon: Megaphone },
@@ -241,6 +244,7 @@ export function App() {
             <div className="py-16 text-center text-sm text-slate-400">Memuat ringkasan sistem...</div>
           )}
 
+          {activeTab === 'operations' && <OperationsPanel token={token} />}
           {activeTab === 'users' && <UsersPanel token={token} />}
           {activeTab === 'admins' && <AdminsPanel token={token} />}
           {activeTab === 'broadcasts' && <BroadcastsPanel token={token} />}

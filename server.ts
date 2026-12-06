@@ -12,11 +12,16 @@ import { createApiRouter } from './src/server/routes/api';
 import { whatsappManager } from './src/server/bot/connectionManager';
 import { handleIncomingMessages } from './src/server/bot/messageHandler';
 import { verifyNativeSoundStickerEngine } from './src/services/soundSticker/soundSticker.compatibility';
+import { sessionManager } from './src/server/services/sessionService';
+import { providerRegistry } from './src/services/providers/provider.registry';
 
 async function bootstrapServer() {
   // Initialize SQLite database & initial configuration/owner
   getDb();
   ensureInitialOwner();
+  providerRegistry.ensureSeeded();
+  const recovery = sessionManager.recoverSessionsOnStartup();
+  logger.info(recovery, 'Media session recovery completed at startup');
   const cfg = getBotConfig();
 
   const soundCfgValidation = validateSoundStickerConfig(appConfig);

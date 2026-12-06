@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
 import { appConfig } from '../config';
-import { createDatabaseBackup, getDb, getStorageStats, runRetentionCleanup } from '../db/database';
+import { createDatabaseBackup, getStorageStats, runRetentionCleanup } from '../db/database';
 import { probeMediaCapabilities } from '../media/mediaProcessor';
 import {
   addAdmin,
@@ -25,6 +25,8 @@ import { getBugReportById, getBugStats, listBugReports, updateBugReport } from '
 import { getBotConfig, resetWelcomeMessage, updateBotConfig } from '../services/configService';
 import { sessionManager } from '../services/sessionService';
 import {
+  cancelActiveJobById,
+  countTotalQueuedOrActiveJobs,
   deleteUserAndData,
   exportUsersCsv,
   getStickerJobById,
@@ -33,9 +35,23 @@ import {
   listStickerJobs,
   listUsers,
 } from '../services/userService';
+import { providerRegistry } from '../../services/providers/provider.registry';
+import {
+  getNativeSoundStickerTelemetry,
+  runNativeEngineSelfTest,
+} from '../../services/soundSticker/soundSticker.service';
 import { whatsappManager } from '../bot/connectionManager';
 import { inspectSoundStickerSupport } from '../bot/soundStickerAdapter';
-import type { BugStatus, DashboardOverview, Permission } from '../../shared/types';
+import type {
+  BugStatus,
+  CropMode,
+  DashboardOverview,
+  JobStatus,
+  Permission,
+  PlatformProviderId,
+  QualityPreset,
+  SessionState,
+} from '../../shared/types';
 import { createAuthRouter, createRateLimiter, requireDashboardAuth, type AuthenticatedRequest } from './auth';
 
 export function createApiRouter(): Router {
@@ -71,15 +87,15 @@ export function createApiRouter(): Router {
       botConfig.soundStickersEnabled,
       botConfig.soundStickerAllowFallback
     );
+    const nativeSoundStickerTelemetry = getNativeSoundStickerTelemetry();
+    const providers = providerRegistry.listProviderStatuses();
+    const sessionsSummary = sessionManager.getSessionsSummary();
     const userStats = getUserStatistics();
     const bugStats = getBugStats();
     const admins = listAdmins();
     const broadcasts = listBroadcasts(100);
     const storage = getStorageStats();
-    const db = getDb();
-    const queuedRow = db.prepare("SELECT COUNT(*) as cnt FROM sticker_jobs WHERE status = 'QUEUED'").get() as {
-      cnt: number;
-    };
+    const queuedAndActive = countTotalQueuedOrActiveJobs();
 
     const overview: DashboardOverview = {
       botConfig,
@@ -88,12 +104,19 @@ export function createApiRouter(): Router {
       whatsapp: wa,
       mediaCapabilities,
       soundStickerCompatibility,
+      nativeSoundStickerTelemetry,
+      providersSummary: {
+        total: providers.length,
+        enabled: providers.filter((p) => p.enabled).length,
+        supported: providers.filter((p) => p.capability === 'SUPPORTED').length,
+      },
+      sessionsSummary,
       processing: {
         totalSuccess: userStats.totalSuccess,
         totalFailed: userStats.totalFailed,
         activeProcessing: sessionManager.getProcessingCount(),
-        queued: queuedRow.cnt || 0,
-        activeSessions: sessionManager.getActiveCount(),
+        queued: Math.max(sessionsSummary.queued, queuedAndActive),
+        activeSessions: sessionsSummary.totalActive,
       },
       system: {
         backend: 'healthy',
@@ -115,6 +138,92 @@ export function createApiRouter(): Router {
       },
     };
     res.json(overview);
+  });
+
+  // Native Sound Sticker Self-Test
+  router.post('/sound-sticker/test', async (req: AuthenticatedRequest, res) => {
+    const telemetry = await runNativeEngineSelfTest();
+    const cfg = getBotConfig();
+    const compatibility = inspectSoundStickerSupport(cfg.soundStickersEnabled, cfg.soundStickerAllowFallback);
+    recordAuditLog({
+      actorJid: 'DASHBOARD',
+      actorPhone: req.dashboardUser || 'admin',
+      action: 'TEST_NATIVE_SOUND_STICKER',
+      target: 'sound_sticker_engine',
+      result: telemetry.lastTestOk ? 'SUCCESS' : 'FAILED',
+      details: telemetry.lastTestDetails || undefined,
+    });
+    res.json({ telemetry, compatibility });
+  });
+
+  // Session Monitoring
+  router.get('/sessions', (req, res) => {
+    const stateParam = typeof req.query.state === 'string' ? req.query.state : 'ACTIVE';
+    const limit = Number.parseInt(String(req.query.limit || '60'), 10) || 60;
+    const validStates = new Set([
+      'ACTIVE',
+      'ALL',
+      'MEDIA_RECEIVED',
+      'AWAITING_MEDIA_CHOICE',
+      'AWAITING_AUDIO',
+      'AWAITING_FINAL_CONFIRMATION',
+      'QUEUED',
+      'PROCESSING',
+      'UPLOADING',
+      'SENDING',
+      'COMPLETED',
+      'FAILED',
+      'CANCELLED',
+      'EXPIRED',
+    ]);
+    const state = validStates.has(stateParam) ? (stateParam as SessionState | 'ACTIVE' | 'ALL') : 'ACTIVE';
+    res.json({
+      sessions: sessionManager.listAllMediaSessions({ state, limit }),
+      summary: sessionManager.getSessionsSummary(),
+    });
+  });
+
+  router.post('/sessions/:sessionId/cancel', (req: AuthenticatedRequest, res) => {
+    const ok = sessionManager.cancelSessionById(req.params.sessionId, 'CANCELLED');
+    if (!ok) {
+      res.status(404).json({ error: 'Sesi tidak ditemukan.' });
+      return;
+    }
+    recordAuditLog({
+      actorJid: 'DASHBOARD',
+      actorPhone: req.dashboardUser || 'admin',
+      action: 'CANCEL_MEDIA_SESSION',
+      target: req.params.sessionId,
+      result: 'SUCCESS',
+    });
+    res.json({ ok: true });
+  });
+
+  // Multi-Platform Provider Monitoring & Control
+  router.get('/providers', (_req, res) => {
+    res.json({ providers: providerRegistry.listProviderStatuses() });
+  });
+
+  router.patch('/providers/:provider', (req: AuthenticatedRequest, res) => {
+    const providerId = req.params.provider as PlatformProviderId;
+    if (typeof req.body?.enabled !== 'boolean') {
+      res.status(400).json({ error: 'Field enabled (boolean) diperlukan.' });
+      return;
+    }
+    const updated = providerRegistry.setProviderEnabled(providerId, req.body.enabled);
+    if (!updated) {
+      res.status(404).json({ error: 'Provider tidak ditemukan.' });
+      return;
+    }
+    recordAuditLog({
+      actorJid: 'DASHBOARD',
+      actorPhone: req.dashboardUser || 'admin',
+      action: 'TOGGLE_PROVIDER',
+      target: providerId,
+      result: 'SUCCESS',
+      details: `enabled=${updated.enabled}`,
+    });
+    res.json({ provider: updated });
   });
 
   // WhatsApp Pairing & Connection Control
@@ -235,10 +344,14 @@ export function createApiRouter(): Router {
     res.json({ ok: true });
   });
 
+  // Job Management
   router.get('/jobs', (req, res) => {
     const limit = Number.parseInt(String(req.query.limit || '50'), 10) || 50;
     const userId = typeof req.query.userId === 'string' ? req.query.userId : undefined;
-    res.json({ jobs: listStickerJobs({ userId, limit }) });
+    const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+    const status = (typeof req.query.status === 'string' ? req.query.status : 'ALL') as JobStatus | 'ALL';
+    const inputType = typeof req.query.inputType === 'string' ? req.query.inputType : undefined;
+    res.json({ jobs: listStickerJobs({ userId, search, status, inputType, limit }) });
   });
 
   router.get('/jobs/:jobId', (req, res) => {
@@ -248,6 +361,26 @@ export function createApiRouter(): Router {
       return;
     }
     res.json({ job });
+  });
+
+  router.post('/jobs/:jobId/cancel', (req: AuthenticatedRequest, res) => {
+    const job = getStickerJobById(req.params.jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Job tidak ditemukan.' });
+      return;
+    }
+    const cancelled = cancelActiveJobById(job.jobId);
+    if (job.sessionId) {
+      sessionManager.cancelSessionById(job.sessionId, 'CANCELLED');
+    }
+    recordAuditLog({
+      actorJid: 'DASHBOARD',
+      actorPhone: req.dashboardUser || 'admin',
+      action: 'CANCEL_JOB',
+      target: job.jobId,
+      result: cancelled ? 'SUCCESS' : 'FAILED',
+    });
+    res.json({ ok: cancelled });
   });
 
   router.get('/previews/:filename', (req, res) => {
@@ -441,6 +574,8 @@ export function createApiRouter(): Router {
   });
 
   router.put('/config', (req: AuthenticatedRequest, res) => {
+    const cropVal = req.body?.defaultCropMode;
+    const qualVal = req.body?.defaultQualityPreset;
     const updated = updateBotConfig({
       botName: typeof req.body?.botName === 'string' ? req.body.botName : undefined,
       welcomeTitle: typeof req.body?.welcomeTitle === 'string' ? req.body.welcomeTitle : undefined,
@@ -457,10 +592,35 @@ export function createApiRouter(): Router {
             : undefined,
       soundStickersEnabled:
         typeof req.body?.soundStickersEnabled === 'boolean' ? req.body.soundStickersEnabled : undefined,
+      soundStickerNativeOnly:
+        typeof req.body?.soundStickerNativeOnly === 'boolean' ? req.body.soundStickerNativeOnly : undefined,
       soundStickerAllowFallback:
         typeof req.body?.soundStickerAllowFallback === 'boolean'
           ? req.body.soundStickerAllowFallback
           : undefined,
+      mediaConfirmationEnabled:
+        typeof req.body?.mediaConfirmationEnabled === 'boolean' ? req.body.mediaConfirmationEnabled : undefined,
+      defaultVideoMode:
+        req.body?.defaultVideoMode === 'animated_sticker' || req.body?.defaultVideoMode === 'sound_sticker_original'
+          ? req.body.defaultVideoMode
+          : undefined,
+      defaultImageMode:
+        req.body?.defaultImageMode === 'static_sticker' || req.body?.defaultImageMode === 'sound_sticker_image'
+          ? req.body.defaultImageMode
+          : undefined,
+      sessionTtlSeconds: typeof req.body?.sessionTtlSeconds === 'number' ? req.body.sessionTtlSeconds : undefined,
+      maxVideoSizeMb: typeof req.body?.maxVideoSizeMb === 'number' ? req.body.maxVideoSizeMb : undefined,
+      maxImageSizeMb: typeof req.body?.maxImageSizeMb === 'number' ? req.body.maxImageSizeMb : undefined,
+      maxAudioSizeMb: typeof req.body?.maxAudioSizeMb === 'number' ? req.body.maxAudioSizeMb : undefined,
+      maxStickerDuration: typeof req.body?.maxStickerDuration === 'number' ? req.body.maxStickerDuration : undefined,
+      maxConcurrentJobsPerUser:
+        typeof req.body?.maxConcurrentJobsPerUser === 'number' ? req.body.maxConcurrentJobsPerUser : undefined,
+      cooldownSeconds: typeof req.body?.cooldownSeconds === 'number' ? req.body.cooldownSeconds : undefined,
+      maxQueueSize: typeof req.body?.maxQueueSize === 'number' ? req.body.maxQueueSize : undefined,
+      defaultCropMode:
+        cropVal === 'FIT' || cropVal === 'FILL' || cropVal === 'CENTER' ? (cropVal as CropMode) : undefined,
+      defaultQualityPreset:
+        qualVal === 'SMALL' || qualVal === 'BALANCED' || qualVal === 'HIGH' ? (qualVal as QualityPreset) : undefined,
       maintenanceMode: typeof req.body?.maintenanceMode === 'boolean' ? req.body.maintenanceMode : undefined,
       retentionDays: typeof req.body?.retentionDays === 'number' ? req.body.retentionDays : undefined,
     });

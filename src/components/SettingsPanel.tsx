@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Database, RotateCcw, Save, Trash } from 'lucide-react';
 import { api } from '../lib/api';
-import type { BotConfig } from '../shared/types';
+import type { BotConfig, CropMode, QualityPreset } from '../shared/types';
 
 interface SettingsPanelProps {
   token: string;
@@ -38,7 +38,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ token, onConfigUpd
     try {
       const res = await api.updateConfig(token, config);
       setConfig(res.config);
-      setNotice('Konfigurasi bot dan welcome message disimpan secara persisten.');
+      setNotice('Konfigurasi bot v1.2.0, batas media, dan welcome message disimpan secara persisten.');
       await onConfigUpdated();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menyimpan konfigurasi.');
@@ -97,7 +97,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ token, onConfigUpd
         </div>
       )}
 
-      <form onSubmit={handleSave} className="bg-[#0D1322] border border-slate-800/80 rounded-xl p-6 space-y-5">
+      <form onSubmit={handleSave} className="bg-[#0D1322] border border-slate-800/80 rounded-xl p-6 space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-800/80">
           <div>
             <h2 className="text-base font-semibold text-white">Identitas Bot & Pesan Sambutan</h2>
@@ -108,7 +108,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ token, onConfigUpd
           <button
             type="button"
             onClick={handleResetWelcome}
-            className="px-3 py-1.5 rounded-lg border border-slate-700 text-xs text-slate-300 hover:text-white flex items-center gap-1.5"
+            className="px-3 py-1.5 rounded-lg border border-slate-700 text-xs text-slate-300 hover:text-white flex items-center gap-1.5 whitespace-nowrap"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             Reset Welcome
@@ -163,7 +163,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ token, onConfigUpd
           </div>
           <textarea
             id="cfg-welcome-msg"
-            rows={7}
+            rows={6}
             value={config.welcomeMessage}
             onChange={(e) => setConfig({ ...config, welcomeMessage: e.target.value })}
             className="w-full px-3.5 py-2.5 bg-[#070B14] border border-slate-700/80 rounded-lg text-sm text-white focus:outline-none focus:border-emerald-500"
@@ -186,7 +186,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ token, onConfigUpd
 
           <div>
             <label htmlFor="cfg-info-text" className="block text-xs font-medium text-slate-300 mb-1.5">
-              Teks Informasi (!info)
+              Teks Informasi (info)
             </label>
             <textarea
               id="cfg-info-text"
@@ -243,58 +243,271 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ token, onConfigUpd
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2">
-          <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg bg-[#070B14] border border-slate-800 cursor-pointer">
-            <div>
-              <div className="text-xs font-medium text-white">Sound Sticker Native (Field 134)</div>
-              <div className="text-[11px] text-slate-400 mt-0.5">
-                Kirim video/audio sebagai 1 pesan Sound Sticker native (animated WebP + audio Opus tertanam).
-              </div>
-            </div>
-            <input
-              type="checkbox"
-              checked={config.soundStickersEnabled}
-              onChange={(e) => setConfig({ ...config, soundStickersEnabled: e.target.checked })}
-              className="w-4 h-4 rounded border-slate-600 text-emerald-500 shrink-0"
-            />
-          </label>
+        {/* Media Confirmation, Native Sound Sticker & Defaults */}
+        <div className="pt-4 border-t border-slate-800/80 space-y-4">
+          <h3 className="text-sm font-semibold text-white">Konfirmasi Media, Native Sound Sticker & Kualitas</h3>
 
-          <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg bg-[#070B14] border border-slate-800 cursor-pointer">
-            <div>
-              <div className="text-xs font-medium text-white">Izinkan Fallback Manual</div>
-              <div className="text-[11px] text-slate-400 mt-0.5">
-                Default OFF. Hanya aktifkan jika ingin mengirim stiker + audio terpisah saat mode native gagal.
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+            <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg bg-[#070B14] border border-slate-800 cursor-pointer">
+              <div>
+                <div className="text-xs font-medium text-white">Konfirmasi Media</div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  Tanya pilihan 1/2/3 sebelum memproses gambar/video.
+                </div>
               </div>
-            </div>
-            <input
-              type="checkbox"
-              checked={config.soundStickerAllowFallback}
-              onChange={(e) => setConfig({ ...config, soundStickerAllowFallback: e.target.checked })}
-              className="w-4 h-4 rounded border-slate-600 text-amber-500 shrink-0"
-            />
-          </label>
+              <input
+                type="checkbox"
+                checked={config.mediaConfirmationEnabled}
+                onChange={(e) => setConfig({ ...config, mediaConfirmationEnabled: e.target.checked })}
+                className="w-4 h-4 rounded border-slate-600 text-emerald-500 shrink-0"
+              />
+            </label>
 
-          <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg bg-[#070B14] border border-slate-800 cursor-pointer">
-            <div>
-              <div className="text-xs font-medium text-white">Mode Pemeliharaan (Maintenance)</div>
-              <div className="text-[11px] text-slate-400 mt-0.5">
-                Menahan proses media pengguna sementara dengan pesan informasi pemeliharaan.
+            <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg bg-[#070B14] border border-slate-800 cursor-pointer">
+              <div>
+                <div className="text-xs font-medium text-white">Sound Sticker Native</div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  Kirim 1 pesan Sound Sticker Field 134 + Opus.
+                </div>
               </div>
+              <input
+                type="checkbox"
+                checked={config.soundStickersEnabled}
+                onChange={(e) => setConfig({ ...config, soundStickersEnabled: e.target.checked })}
+                className="w-4 h-4 rounded border-slate-600 text-emerald-500 shrink-0"
+              />
+            </label>
+
+            <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg bg-[#070B14] border border-slate-800 cursor-pointer">
+              <div>
+                <div className="text-xs font-medium text-white">Izinkan Fallback Manual</div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  Default OFF. Kirim stiker + audio terpisah saat native gagal.
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={config.soundStickerAllowFallback}
+                onChange={(e) => setConfig({ ...config, soundStickerAllowFallback: e.target.checked })}
+                className="w-4 h-4 rounded border-slate-600 text-amber-500 shrink-0"
+              />
+            </label>
+
+            <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg bg-[#070B14] border border-slate-800 cursor-pointer">
+              <div>
+                <div className="text-xs font-medium text-white">Mode Pemeliharaan</div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  Tahan proses media pengguna sementara.
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={config.maintenanceMode}
+                onChange={(e) => setConfig({ ...config, maintenanceMode: e.target.checked })}
+                className="w-4 h-4 rounded border-slate-600 text-emerald-500 shrink-0"
+              />
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+            <div>
+              <label htmlFor="cfg-def-vid" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Default Video (jika konfirmasi OFF)
+              </label>
+              <select
+                id="cfg-def-vid"
+                value={config.defaultVideoMode}
+                onChange={(e) =>
+                  setConfig({
+                    ...config,
+                    defaultVideoMode: e.target.value as 'animated_sticker' | 'sound_sticker_original',
+                  })
+                }
+                className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs text-white"
+              >
+                <option value="sound_sticker_original">Sound Sticker (Suara Asli)</option>
+                <option value="animated_sticker">Animated Sticker</option>
+              </select>
             </div>
-            <input
-              type="checkbox"
-              checked={config.maintenanceMode}
-              onChange={(e) => setConfig({ ...config, maintenanceMode: e.target.checked })}
-              className="w-4 h-4 rounded border-slate-600 text-emerald-500 shrink-0"
-            />
-          </label>
+
+            <div>
+              <label htmlFor="cfg-def-img" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Default Gambar (jika konfirmasi OFF)
+              </label>
+              <select
+                id="cfg-def-img"
+                value={config.defaultImageMode}
+                onChange={(e) =>
+                  setConfig({
+                    ...config,
+                    defaultImageMode: e.target.value as 'static_sticker' | 'sound_sticker_image',
+                  })
+                }
+                className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs text-white"
+              >
+                <option value="static_sticker">Static Sticker</option>
+                <option value="sound_sticker_image">Sound Sticker (+ Audio)</option>
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="cfg-def-crop" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Default Crop Mode
+              </label>
+              <select
+                id="cfg-def-crop"
+                value={config.defaultCropMode}
+                onChange={(e) => setConfig({ ...config, defaultCropMode: e.target.value as CropMode })}
+                className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs text-white"
+              >
+                <option value="FIT">FIT (Utuh + Transparan)</option>
+                <option value="FILL">FILL (Penuh 512×512)</option>
+                <option value="CENTER">CENTER (Potong Tengah)</option>
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="cfg-def-qual" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Default Kualitas Preset
+              </label>
+              <select
+                id="cfg-def-qual"
+                value={config.defaultQualityPreset}
+                onChange={(e) => setConfig({ ...config, defaultQualityPreset: e.target.value as QualityPreset })}
+                className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs text-white"
+              >
+                <option value="SMALL">SMALL (Ringan)</option>
+                <option value="BALANCED">BALANCED (Seimbang)</option>
+                <option value="HIGH">HIGH (Tajam)</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        {/* Smart Limits & Session Timeout */}
+        <div className="pt-4 border-t border-slate-800/80 space-y-4">
+          <h3 className="text-sm font-semibold text-white">Batas Media, Sesi & Perlindungan Beban</h3>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+            <div>
+              <label htmlFor="cfg-ttl" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Timeout Sesi (Detik)
+              </label>
+              <input
+                id="cfg-ttl"
+                type="number"
+                min={60}
+                max={7200}
+                value={config.sessionTtlSeconds}
+                onChange={(e) => setConfig({ ...config, sessionTtlSeconds: Number(e.target.value) || 900 })}
+                className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs font-mono text-white"
+              />
+            </div>
+            <div>
+              <label htmlFor="cfg-max-vid" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Maks Video (MB)
+              </label>
+              <input
+                id="cfg-max-vid"
+                type="number"
+                min={1}
+                max={150}
+                value={config.maxVideoSizeMb}
+                onChange={(e) => setConfig({ ...config, maxVideoSizeMb: Number(e.target.value) || 50 })}
+                className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs font-mono text-white"
+              />
+            </div>
+            <div>
+              <label htmlFor="cfg-max-img" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Maks Gambar (MB)
+              </label>
+              <input
+                id="cfg-max-img"
+                type="number"
+                min={1}
+                max={50}
+                value={config.maxImageSizeMb}
+                onChange={(e) => setConfig({ ...config, maxImageSizeMb: Number(e.target.value) || 15 })}
+                className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs font-mono text-white"
+              />
+            </div>
+            <div>
+              <label htmlFor="cfg-max-aud" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Maks Audio (MB)
+              </label>
+              <input
+                id="cfg-max-aud"
+                type="number"
+                min={1}
+                max={50}
+                value={config.maxAudioSizeMb}
+                onChange={(e) => setConfig({ ...config, maxAudioSizeMb: Number(e.target.value) || 15 })}
+                className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs font-mono text-white"
+              />
+            </div>
+            <div>
+              <label htmlFor="cfg-max-dur" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Maks Durasi Stiker (Detik)
+              </label>
+              <input
+                id="cfg-max-dur"
+                type="number"
+                min={1}
+                max={30}
+                value={config.maxStickerDuration}
+                onChange={(e) => setConfig({ ...config, maxStickerDuration: Number(e.target.value) || 10 })}
+                className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs font-mono text-white"
+              />
+            </div>
+            <div>
+              <label htmlFor="cfg-max-conc" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Concurrent Job / User
+              </label>
+              <input
+                id="cfg-max-conc"
+                type="number"
+                min={1}
+                max={10}
+                value={config.maxConcurrentJobsPerUser}
+                onChange={(e) => setConfig({ ...config, maxConcurrentJobsPerUser: Number(e.target.value) || 2 })}
+                className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs font-mono text-white"
+              />
+            </div>
+            <div>
+              <label htmlFor="cfg-cooldown" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Cooldown User (Detik)
+              </label>
+              <input
+                id="cfg-cooldown"
+                type="number"
+                min={0}
+                max={120}
+                value={config.cooldownSeconds}
+                onChange={(e) => setConfig({ ...config, cooldownSeconds: Number(e.target.value) || 0 })}
+                className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs font-mono text-white"
+              />
+            </div>
+            <div>
+              <label htmlFor="cfg-queue" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Maks Antrean Global
+              </label>
+              <input
+                id="cfg-queue"
+                type="number"
+                min={1}
+                max={200}
+                value={config.maxQueueSize}
+                onChange={(e) => setConfig({ ...config, maxQueueSize: Number(e.target.value) || 20 })}
+                className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs font-mono text-white"
+              />
+            </div>
+          </div>
         </div>
 
         <div className="pt-2">
           <button
             type="submit"
             disabled={saving}
-            className="px-5 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white flex items-center gap-2"
+            className="px-5 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white flex items-center gap-2 whitespace-nowrap"
           >
             <Save className="w-4 h-4" />
             {saving ? 'Menyimpan...' : 'Simpan Konfigurasi'}
@@ -314,7 +527,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ token, onConfigUpd
           <button
             type="button"
             onClick={handleBackup}
-            className="px-4 py-2 rounded-lg border border-cyan-500/50 text-xs font-medium text-cyan-300 hover:bg-cyan-500/10 flex items-center gap-1.5"
+            className="px-4 py-2 rounded-lg border border-cyan-500/50 text-xs font-medium text-cyan-300 hover:bg-cyan-500/10 flex items-center gap-1.5 whitespace-nowrap"
           >
             <Database className="w-3.5 h-3.5" />
             Backup Database
@@ -322,7 +535,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ token, onConfigUpd
           <button
             type="button"
             onClick={handleCleanup}
-            className="px-4 py-2 rounded-lg border border-slate-700 text-xs font-medium text-slate-200 hover:border-slate-500 flex items-center gap-1.5"
+            className="px-4 py-2 rounded-lg border border-slate-700 text-xs font-medium text-slate-200 hover:border-slate-500 flex items-center gap-1.5 whitespace-nowrap"
           >
             <Trash className="w-3.5 h-3.5" />
             Bersihkan Retensi

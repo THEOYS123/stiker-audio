@@ -1,17 +1,91 @@
 import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
 import { appConfig } from '../../server/config';
+import { getDb } from '../../server/db/database';
 import { logger, sanitizeErrorMessage } from '../../server/logger';
-import { saveStickerPreview } from '../../server/media/mediaProcessor';
+import { probeMediaCapabilities, saveStickerPreview } from '../../server/media/mediaProcessor';
 import { buildSafeDiagnosticSummary, createBugReport } from '../../server/services/bugReportService';
-import { completeStickerJob } from '../../server/services/userService';
-import type { StickerJobRecord } from '../../shared/types';
-import { inspectSoundStickerSupport } from './soundSticker.compatibility';
+import { completeStickerJob, updateJobStageStatus } from '../../server/services/userService';
+import type {
+  AudioSourceMode,
+  CropMode,
+  NativeSoundStickerTelemetry,
+  QualityPreset,
+  StickerJobRecord,
+} from '../../shared/types';
+import { inspectSoundStickerSupport, verifyNativeSoundStickerEngine } from './soundSticker.compatibility';
 import { encodeSoundStickerAssets } from './soundSticker.encoder';
 import { sendNativeSoundSticker } from './soundSticker.sender';
 import { SoundStickerEngineError } from './soundSticker.validator';
 
 export const USER_NATIVE_FAILURE_MESSAGE =
-  '❌ Maaf, proses Sound Sticker belum berhasil karena ada masalah pada sistem pengiriman native. Media kamu tidak dikirim sebagai stiker biasa. Silakan coba kembali nanti.';
+  '❌ Maaf, proses Sound Sticker belum berhasil karena ada kendala pada sistem pengiriman native. Media kamu tidak dikirim sebagai stiker biasa. Kamu bisa ketik *ulangi* atau coba kembali beberapa saat lagi.';
+
+export function getNativeSoundStickerTelemetry(): NativeSoundStickerTelemetry {
+  const db = getDb();
+  const row = db.prepare('SELECT * FROM native_engine_telemetry WHERE id = 1').get() as
+    | Record<string, unknown>
+    | undefined;
+  if (!row) {
+    return {
+      lastSuccessAt: null,
+      lastSuccessJobId: null,
+      lastFailureAt: null,
+      lastFailureReason: null,
+      lastFailureJobId: null,
+      lastTestAt: null,
+      lastTestOk: null,
+      lastTestDetails: null,
+    };
+  }
+  return {
+    lastSuccessAt: row.last_success_at ? String(row.last_success_at) : null,
+    lastSuccessJobId: row.last_success_job_id ? String(row.last_success_job_id) : null,
+    lastFailureAt: row.last_failure_at ? String(row.last_failure_at) : null,
+    lastFailureReason: row.last_failure_reason ? String(row.last_failure_reason) : null,
+    lastFailureJobId: row.last_failure_job_id ? String(row.last_failure_job_id) : null,
+    lastTestAt: row.last_test_at ? String(row.last_test_at) : null,
+    lastTestOk: row.last_test_ok !== null && row.last_test_ok !== undefined ? Boolean(row.last_test_ok) : null,
+    lastTestDetails: row.last_test_details ? String(row.last_test_details) : null,
+  };
+}
+
+export function recordNativeSendSuccess(jobId: string): void {
+  const db = getDb();
+  db.prepare(
+    'UPDATE native_engine_telemetry SET last_success_at = ?, last_success_job_id = ? WHERE id = 1'
+  ).run(new Date().toISOString(), jobId);
+}
+
+export function recordNativeSendFailure(jobId: string, reason: string): void {
+  const db = getDb();
+  db.prepare(
+    'UPDATE native_engine_telemetry SET last_failure_at = ?, last_failure_reason = ?, last_failure_job_id = ? WHERE id = 1'
+  ).run(new Date().toISOString(), reason.slice(0, 300), jobId);
+}
+
+export async function runNativeEngineSelfTest(): Promise<NativeSoundStickerTelemetry> {
+  const protoCheck = verifyNativeSoundStickerEngine();
+  const mediaCaps = await probeMediaCapabilities();
+  const ok = protoCheck.ok && mediaCaps.ffmpegAvailable && mediaCaps.libopus && mediaCaps.libwebpAnim && mediaCaps.sharpAvailable;
+  const details = ok
+    ? `Protobuf F134/F26/RT OK · FFmpeg ${mediaCaps.ffmpegVersion || 'ready'} · libopus + libwebp_anim + Sharp OK`
+    : [
+        ...protoCheck.errors,
+        !mediaCaps.ffmpegAvailable ? 'FFmpeg missing' : '',
+        !mediaCaps.libopus ? 'libopus missing' : '',
+        !mediaCaps.libwebpAnim ? 'libwebp_anim missing' : '',
+      ]
+        .filter(Boolean)
+        .join('; ');
+
+  const db = getDb();
+  const now = new Date().toISOString();
+  db.prepare(
+    'UPDATE native_engine_telemetry SET last_test_at = ?, last_test_ok = ?, last_test_details = ? WHERE id = 1'
+  ).run(now, ok ? 1 : 0, details.slice(0, 400));
+
+  return getNativeSoundStickerTelemetry();
+}
 
 export interface ProcessAndSendSoundStickerParams {
   sock: WASocket;
@@ -23,11 +97,21 @@ export interface ProcessAndSendSoundStickerParams {
   inputType: 'video' | 'tiktok' | 'video_audio' | 'image_audio';
   mediaBuffer: Buffer;
   audioBuffer?: Buffer;
+  replaceAudio?: boolean;
+  audioMode?: AudioSourceMode;
   quoted?: WAMessage;
   botName: string;
   soundStickersEnabled: boolean;
   allowFallback: boolean;
+  nativeOnly?: boolean;
+  maxDurationSeconds?: number;
+  trimStartSeconds?: number | null;
+  trimEndSeconds?: number | null;
+  cropMode?: CropMode;
+  qualityPreset?: QualityPreset;
   emoji?: string;
+  onStage?: (stage: 'ENCODING_WEBP' | 'ENCODING_AUDIO' | 'VALIDATING' | 'UPLOADING' | 'SENDING') => Promise<void> | void;
+  suppressFailureChatNotice?: boolean;
 }
 
 export async function processAndSendSoundSticker(
@@ -43,15 +127,27 @@ export async function processAndSendSoundSticker(
     inputType,
     mediaBuffer,
     audioBuffer,
+    replaceAudio,
+    audioMode,
     quoted,
     botName,
     soundStickersEnabled,
     allowFallback,
+    nativeOnly,
+    maxDurationSeconds,
+    trimStartSeconds,
+    trimEndSeconds,
+    cropMode,
+    qualityPreset,
     emoji = '🎵',
+    onStage,
+    suppressFailureChatNotice = false,
   } = params;
 
   const effectiveAllowFallback = Boolean(allowFallback);
-  const effectiveNativeOnly = appConfig.soundStickerNativeOnly && !effectiveAllowFallback;
+  const effectiveNativeOnly = (nativeOnly ?? appConfig.soundStickerNativeOnly) && !effectiveAllowFallback;
+  const effectiveAudioMode: AudioSourceMode =
+    audioMode || (replaceAudio || inputType === 'video_audio' ? 'replacement' : inputType === 'image_audio' ? 'attached' : 'original');
 
   try {
     if (!soundStickersEnabled && !effectiveAllowFallback) {
@@ -83,11 +179,25 @@ export async function processAndSendSoundSticker(
       inputType,
       mediaBuffer,
       audioBuffer,
+      replaceAudio,
       packName: botName,
       publisher: 'Sticker Sound Bot',
-      maxDurationSeconds: appConfig.soundStickerAudioMaxSeconds,
+      maxDurationSeconds: maxDurationSeconds ?? appConfig.soundStickerAudioMaxSeconds,
       webpMaxBytes: appConfig.soundStickerWebpMaxBytes,
+      trimStartSeconds,
+      trimEndSeconds,
+      cropMode,
+      qualityPreset,
+      onStage: async (s) => {
+        await onStage?.(s);
+      },
     });
+
+    updateJobStageStatus(job.jobId, 'UPLOADING');
+    await onStage?.('UPLOADING');
+
+    updateJobStageStatus(job.jobId, 'SENDING');
+    await onStage?.('SENDING');
 
     const sendRes = await sendNativeSoundSticker({
       sock,
@@ -103,11 +213,15 @@ export async function processAndSendSoundSticker(
 
     const previewPath = saveStickerPreview(job.jobId, encoded.webpBuffer);
     const isNative = sendRes.deliveredMode === 'native_field_134';
+    if (isNative) {
+      recordNativeSendSuccess(job.jobId);
+    }
 
     completeStickerJob({
       jobId: job.jobId,
       status: 'SUCCESS',
       outputType: isNative ? 'sound_sticker' : 'fallback_sticker_audio',
+      audioMode: effectiveAudioMode,
       soundMode: isNative ? 'native_field_134' : 'fallback_separate',
       outputFileSize: encoded.webpSizeBytes,
       dimensions: `${encoded.width}x${encoded.height}`,
@@ -128,10 +242,13 @@ export async function processAndSendSoundSticker(
       'Native Sound Sticker processing/delivery failed (strict no-fallback enforced)'
     );
 
+    recordNativeSendFailure(job.jobId, safeErr);
+
     completeStickerJob({
       jobId: job.jobId,
       status: 'FAILED',
       outputType: 'sound_sticker',
+      audioMode: effectiveAudioMode,
       soundMode: 'none',
       processingTimeMs: Date.now() - startedAt,
       errorCode,
@@ -153,7 +270,9 @@ export async function processAndSendSoundSticker(
       notifyAdmins: true,
     });
 
-    await sock.sendMessage(chatJid, { text: USER_NATIVE_FAILURE_MESSAGE }, { quoted });
+    if (!suppressFailureChatNotice) {
+      await sock.sendMessage(chatJid, { text: USER_NATIVE_FAILURE_MESSAGE }, { quoted });
+    }
     return false;
   }
 }
