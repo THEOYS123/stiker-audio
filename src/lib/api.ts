@@ -1,4 +1,5 @@
 import type {
+  AdminAccessDiagnostics,
   AdminRecord,
   AuditLogRecord,
   BotConfig,
@@ -16,6 +17,9 @@ import type {
   SessionState,
   SoundStickerCompatibility,
   StickerJobRecord,
+  SystemHealthSnapshot,
+  SystemUpdateState,
+  UpdateHistoryRecord,
   UserRecord,
 } from '../shared/types';
 
@@ -239,4 +243,40 @@ export const api = {
       { method: 'POST' },
       token
     ),
+
+  getUpdates: (token: string) =>
+    requestJson<{
+      state: SystemUpdateState;
+      history: UpdateHistoryRecord[];
+      qualityGate: {
+        passed: boolean;
+        nodeVersion: string;
+        nodeSupported: boolean;
+        lockfilePresent: boolean;
+        nativeSoundStickerOk: boolean;
+        mediaEngineReady: boolean;
+        databaseIntegrityOk: boolean;
+        details: string[];
+      };
+    }>('/api/updates', {}, token),
+
+  checkUpdates: (token: string) =>
+    requestJson<{
+      state: SystemUpdateState;
+      historyEntry: UpdateHistoryRecord;
+      policy: { decision: string; reason: string; requiresOwnerApproval: boolean };
+    }>('/api/updates/check', { method: 'POST' }, token),
+
+  rollbackUpdates: (token: string, reason: string) =>
+    requestJson<{ ok: boolean; message: string }>(
+      '/api/updates/rollback',
+      { method: 'POST', body: JSON.stringify({ reason }) },
+      token
+    ),
+
+  getSystemHealth: (token: string) =>
+    requestJson<{ health: SystemHealthSnapshot }>('/api/system/health', {}, token),
+
+  getAdminDiagnostics: (token: string) =>
+    requestJson<{ diagnostics: AdminAccessDiagnostics }>('/api/admins/diagnostics', {}, token),
 };

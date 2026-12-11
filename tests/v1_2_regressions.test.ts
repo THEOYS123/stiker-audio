@@ -366,7 +366,7 @@ test('TC4: Silent video notes lack of original audio and supports choice 3 + new
   const { sock, sentMessages, relayedMessages } = createMockSocket();
 
   await handleIncomingMessages(sock, [makeVideoMsg(jid, 'VID-TC4', silentVideoBuf)]);
-  assert.ok(sentMessages.some((m) => String(m.content.text || '').includes('tidak memiliki suara asli')));
+  assert.ok(sentMessages.some((m) => /tidak memiliki suara asli|nggak punya suara asli|nggak ada suara asli/i.test(String(m.content.text || ''))));
 
   // Choice 2 warns instead of failing hard
   await handleIncomingMessages(sock, [makeTextMsg(jid, 'C-TC4-2', '2')]);
@@ -527,7 +527,7 @@ test('TC11: Strict native failure does not fall back to plain sticker and update
     const statusRes = await fetch(`${baseUrl}/status`);
     assert.equal(statusRes.status, 200);
     const statusJson = (await statusRes.json()) as { version: string; mediaEngineReady: boolean };
-    assert.equal(statusJson.version, '1.2.0');
+    assert.equal(statusJson.version, '1.2.5');
     assert.equal(statusJson.mediaEngineReady, true);
 
     // Bootstrap dashboard admin for ephemeral test DB & use Bearer token
@@ -544,7 +544,7 @@ test('TC11: Strict native failure does not fall back to plain sticker and update
     const overviewRes = await fetch(`${baseUrl}/dashboard/overview`, { headers: authHeader });
     assert.equal(overviewRes.status, 200);
     const overviewJson = (await overviewRes.json()) as { appVersion: string; providersSummary: { total: number } };
-    assert.equal(overviewJson.appVersion, '1.2.0');
+    assert.equal(overviewJson.appVersion, '1.2.5');
     assert.equal(overviewJson.providersSummary.total, 7);
 
     const selfTestRes = await fetch(`${baseUrl}/sound-sticker/test`, {

@@ -2,6 +2,20 @@
 
 Semua perubahan penting pada proyek **STICKER SOUND BOT** didokumentasikan pada file ini.
 
+## [1.2.5] - 2026-12-11
+
+### Fixed
+- **Admin Authentication (PN + LID)**: Memperbaiki kegagalan deteksi admin saat pengguna yang sudah ditambahkan via `addadmin` menjalankan `!admin` dari chat `@lid`, grup `participantAlt`/`remoteJidAlt`, atau nomor ter-format lain. Ditambahkan `senderIdentity.ts`, tabel SQLite `pn_lid_mappings`, sinkronisasi `lidMapping` (`getPNForLID`/`getLIDForPN`), fungsi terpadu `checkAdminPermission`, serta perintah diagnostik Owner `!admincheck`.
+- **Broadcast Recipient Resolution**: Memperbaiki filter penerima broadcast agar tetap menjangkau akun berbasis LID yang kolom `phone`-nya kosong (`COALESCE(NULLIF(phone, ''), jid)`).
+
+### Added
+- **Smart Baileys Auto Update & WA Web Compatibility Manager**: Sistem pengecekan update berkala (`src/services/update/*`) dengan kebijakan versi semver (`PATCH` auto, `MINOR` gated, `MAJOR` manual approval), GitHub Actions workflow `.github/workflows/baileys-update-check.yml`, fallback versi WA Web 4-tier (`fetchLatestWaWebVersion` → `fetchLatestBaileysVersion` → `last_known_working` → default maintainer), deteksi protocol mismatch (`405`/`426`/outdated), serta rollback aman tanpa menghapus kredensial `data/auth/` atau data SQLite.
+- **Natural Gen Z Indonesian Conversation Engine (`conversation.ts`)**: Bahasa bot yang lebih santai, luwes, dan bervariasi (*aku/kamu/sip/oke/mantap*), batas maksimal 2 emoji (`emojiLevel`), respon jujur saat ditanya identitas bot (*bot atau manusia?*), nada serius untuk error/admin/keamanan, serta konfigurasi kepribadian dari Dashboard maupun `.env`.
+- **Auto Startinfo Activation**: Pengguna baru otomatis mendapat `announcement_opt_in = 1` beserta pemberitahuan pertama untuk mengetik `stopinfo`, plus migrasi SQLite idempoten untuk baris `NULL` lama tanpa mengubah pengguna yang sudah eksplisit `0` (`stopinfo`).
+- **Smart Health Monitoring (`healthService.ts`)**: Pemantauan WhatsApp runtime, antrean job, FFmpeg/FFprobe/Sharp/libopus, temp files, ruang disk, integritas SQLite (`PRAGMA quick_check(1)`), backup terbaru, alert Owner terdeduplikasi, dan perintah `health` / `!updatehealth`.
+- **Bounded Job Queue & Duplicate Prevention (`jobQueueService.ts`)**: Pembatasan worker FFmpeg paralel (`MAX_FFMPEG_WORKERS`) serta pencegahan duplikasi stanza ID pesan masuk dan hash media SHA-256.
+- **Dashboard Updates & Health Tab**: Panel baru *Updates & Health* beserta kontrol Conversation & Baileys Update di *Settings* dan indikator PN/LID di *Admins & RBAC*.
+
 ## [1.2.0] - 2026-12-06
 
 ### Added

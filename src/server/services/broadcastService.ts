@@ -31,7 +31,7 @@ function mapBroadcastRow(r: Record<string, unknown>): BroadcastRecord {
 export function countEligibleRecipients(): number {
   const db = getDb();
   const row = db
-    .prepare("SELECT COUNT(DISTINCT phone) as cnt FROM users WHERE announcement_opt_in = 1 AND status = 'ACTIVE'")
+    .prepare("SELECT COUNT(DISTINCT COALESCE(NULLIF(phone, ''), jid)) as cnt FROM users WHERE announcement_opt_in = 1 AND status = 'ACTIVE'")
     .get() as { cnt: number };
   return row.cnt || 0;
 }
@@ -48,7 +48,7 @@ export function createDraftBroadcast(params: {
     .prepare(`
       SELECT id, jid, phone FROM users
       WHERE announcement_opt_in = 1 AND status = 'ACTIVE'
-      GROUP BY phone
+      GROUP BY COALESCE(NULLIF(phone, ''), jid)
       ORDER BY last_seen DESC
     `)
     .all() as Array<{ id: string; jid: string; phone: string }>;

@@ -5,7 +5,8 @@ import { appConfig } from '../config';
 import { createDatabaseBackup, getStorageStats, runRetentionCleanup } from '../db/database';
 import { probeMediaCapabilities } from '../media/mediaProcessor';
 import {
-  addAdmin,
+  addAdminWithSocketResolution,
+  getAdminAccessDiagnostics,
   isValidPermission,
   listAdmins,
   listAuditLogs,
@@ -13,6 +14,8 @@ import {
   removeAdmin,
   setAdminPermissions,
 } from '../services/adminService';
+import { getSystemHealthSnapshot } from '../services/healthService';
+import { getUpdateCenterData, runUpdateCheck, triggerManualRollback } from '../../services/update/update.manager';
 import {
   cancelBroadcast,
   confirmAndQueueBroadcast,
@@ -400,26 +403,31 @@ export function createApiRouter(): Router {
     res.json({ admins: listAdmins() });
   });
 
-  router.post('/admins', (req: AuthenticatedRequest, res) => {
+  router.get('/admins/diagnostics', (_req, res) => {
+    res.json({ diagnostics: getAdminAccessDiagnostics() });
+  });
+
+  router.post('/admins', async (req: AuthenticatedRequest, res) => {
     const phoneOrJid = typeof req.body?.phone === 'string' ? req.body.phone : '';
     const pushName = typeof req.body?.pushName === 'string' ? req.body.pushName : null;
     const permissions = Array.isArray(req.body?.permissions)
       ? (req.body.permissions.filter((p: unknown) => typeof p === 'string' && isValidPermission(p)) as Permission[])
       : undefined;
 
-    const result = addAdmin({
+    const result = await addAdminWithSocketResolution({
       phoneOrJid,
       pushName,
       permissions,
       actorJid: 'DASHBOARD',
       actorPhone: req.dashboardUser || 'admin',
+      sock: whatsappManager.getSocket(),
     });
 
     if (!result.ok) {
       res.status(400).json({ error: result.error });
       return;
     }
-    res.status(201).json({ admin: result.admin });
+    res.status(201).json({ admin: result.admin, waRegistered: result.waRegistered });
   });
 
   router.patch('/admins/:phone/permissions', (req: AuthenticatedRequest, res) => {
@@ -623,6 +631,49 @@ export function createApiRouter(): Router {
         qualVal === 'SMALL' || qualVal === 'BALANCED' || qualVal === 'HIGH' ? (qualVal as QualityPreset) : undefined,
       maintenanceMode: typeof req.body?.maintenanceMode === 'boolean' ? req.body.maintenanceMode : undefined,
       retentionDays: typeof req.body?.retentionDays === 'number' ? req.body.retentionDays : undefined,
+      personality:
+        req.body?.personality === 'casual_id' ||
+        req.body?.personality === 'friendly' ||
+        req.body?.personality === 'formal'
+          ? req.body.personality
+          : undefined,
+      replyStyle:
+        req.body?.replyStyle === 'natural' ||
+        req.body?.replyStyle === 'concise' ||
+        req.body?.replyStyle === 'structured'
+          ? req.body.replyStyle
+          : undefined,
+      emojiLevel:
+        req.body?.emojiLevel === 'none' || req.body?.emojiLevel === 'low' || req.body?.emojiLevel === 'medium'
+          ? req.body.emojiLevel
+          : undefined,
+      responseLength:
+        req.body?.responseLength === 'short' ||
+        req.body?.responseLength === 'medium' ||
+        req.body?.responseLength === 'detailed'
+          ? req.body.responseLength
+          : undefined,
+      baileysAutoUpdateEnabled:
+        typeof req.body?.baileysAutoUpdateEnabled === 'boolean' ? req.body.baileysAutoUpdateEnabled : undefined,
+      baileysUpdateChannel:
+        req.body?.baileysUpdateChannel === 'beta' || req.body?.baileysUpdateChannel === 'stable'
+          ? req.body.baileysUpdateChannel
+          : undefined,
+      baileysAutoUpdateMode:
+        req.body?.baileysAutoUpdateMode === 'patch' ||
+        req.body?.baileysAutoUpdateMode === 'minor' ||
+        req.body?.baileysAutoUpdateMode === 'manual'
+          ? req.body.baileysAutoUpdateMode
+          : undefined,
+      baileysAutoDeploy: typeof req.body?.baileysAutoDeploy === 'boolean' ? req.body.baileysAutoDeploy : undefined,
+      baileysUpdateCheckIntervalHours:
+        typeof req.body?.baileysUpdateCheckIntervalHours === 'number'
+          ? req.body.baileysUpdateCheckIntervalHours
+          : undefined,
+      baileysStagingRequired:
+        typeof req.body?.baileysStagingRequired === 'boolean' ? req.body.baileysStagingRequired : undefined,
+      baileysAutoRollback:
+        typeof req.body?.baileysAutoRollback === 'boolean' ? req.body.baileysAutoRollback : undefined,
     });
     recordAuditLog({
       actorJid: 'DASHBOARD',
@@ -670,6 +721,46 @@ export function createApiRouter(): Router {
       details: `Jobs deleted: ${result.deletedJobs}, Previews deleted: ${result.deletedPreviews}`,
     });
     res.json({ ok: true, ...result });
+  });
+
+  // Update Center, Baileys Compatibility & Smart Health Monitoring (v1.2.5)
+  router.get('/updates', async (_req, res) => {
+    const center = await getUpdateCenterData();
+    res.json(center);
+  });
+
+  router.post('/updates/check', async (req: AuthenticatedRequest, res) => {
+    const result = await runUpdateCheck({ actor: req.dashboardUser || 'DASHBOARD' });
+    recordAuditLog({
+      actorJid: 'DASHBOARD',
+      actorPhone: req.dashboardUser || 'admin',
+      action: 'CHECK_BAILEYS_UPDATE',
+      target: result.check.latestVersion || result.check.currentVersion,
+      result: result.check.fetchError ? 'FAILED' : 'SUCCESS',
+      details: `${result.check.updateTier}: ${result.policy.decision}`,
+    });
+    res.json(result);
+  });
+
+  router.post('/updates/rollback', async (req: AuthenticatedRequest, res) => {
+    const reason = typeof req.body?.reason === 'string' && req.body.reason.trim()
+      ? req.body.reason.trim()
+      : 'Manual rollback via Dashboard Update Center';
+    const result = await triggerManualRollback(reason, req.dashboardUser || 'DASHBOARD');
+    recordAuditLog({
+      actorJid: 'DASHBOARD',
+      actorPhone: req.dashboardUser || 'admin',
+      action: 'SAFE_ROLLBACK',
+      target: 'baileys_compat',
+      result: result.ok ? 'SUCCESS' : 'FAILED',
+      details: result.message,
+    });
+    res.json(result);
+  });
+
+  router.get('/system/health', async (_req, res) => {
+    const health = await getSystemHealthSnapshot();
+    res.json({ health });
   });
 
   return router;

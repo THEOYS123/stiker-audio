@@ -191,6 +191,7 @@ export const AdminsPanel: React.FC<AdminsPanelProps> = ({ token }) => {
                 <tr>
                   <th className="py-3 px-4 font-medium">Peran</th>
                   <th className="py-3 px-4 font-medium">Nomor</th>
+                  <th className="py-3 px-4 font-medium">Identitas WA</th>
                   <th className="py-3 px-4 font-medium">Nama</th>
                   <th className="py-3 px-4 font-medium">Hak Akses</th>
                   <th className="py-3 px-4 font-medium">Ditambahkan</th>
@@ -206,6 +207,9 @@ export const AdminsPanel: React.FC<AdminsPanelProps> = ({ token }) => {
                       </span>
                     </td>
                     <td className="py-3 px-4 font-mono text-white tabular-nums">{adm.phone}</td>
+                    <td className="py-3 px-4 font-mono text-[11px] text-slate-300">
+                      {adm.pnJid ? 'PN' : '-'} / {adm.lidJid ? 'LID' : '-'}
+                    </td>
                     <td className="py-3 px-4 text-slate-300">{adm.pushName || '-'}</td>
                     <td className="py-3 px-4 text-slate-400 font-mono">
                       {adm.role === 'OWNER' ? 'ALL PERMISSIONS' : `${adm.permissions.length} izin`}

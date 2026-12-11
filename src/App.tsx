@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Activity,
   Bug,
   Layers,
   LayoutDashboard,
@@ -19,15 +20,17 @@ import { BugsPanel } from './components/BugsPanel';
 import { OperationsPanel } from './components/OperationsPanel';
 import { OverviewPanel } from './components/OverviewPanel';
 import { SettingsPanel } from './components/SettingsPanel';
+import { UpdateCenterPanel } from './components/UpdateCenterPanel';
 import { UsersPanel } from './components/UsersPanel';
 import { ApiError, api } from './lib/api';
 import type { DashboardOverview, StickerJobRecord } from './shared/types';
 
-type TabId = 'overview' | 'operations' | 'users' | 'admins' | 'broadcasts' | 'bugs' | 'settings';
+type TabId = 'overview' | 'operations' | 'updates' | 'users' | 'admins' | 'broadcasts' | 'bugs' | 'settings';
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; icon: React.FC<{ className?: string }> }> = [
   { id: 'overview', label: 'Overview & Pairing', icon: LayoutDashboard },
   { id: 'operations', label: 'Sessions & Providers', icon: Layers },
+  { id: 'updates', label: 'Updates & Health', icon: Activity },
   { id: 'users', label: 'User Management', icon: Users },
   { id: 'admins', label: 'Admins & Audit', icon: Shield },
   { id: 'broadcasts', label: 'Announcements', icon: Megaphone },
@@ -245,6 +248,7 @@ export function App() {
           )}
 
           {activeTab === 'operations' && <OperationsPanel token={token} />}
+          {activeTab === 'updates' && <UpdateCenterPanel token={token} onRefreshOverview={loadDashboard} />}
           {activeTab === 'users' && <UsersPanel token={token} />}
           {activeTab === 'admins' && <AdminsPanel token={token} />}
           {activeTab === 'broadcasts' && <BroadcastsPanel token={token} />}

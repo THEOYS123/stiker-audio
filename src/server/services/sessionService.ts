@@ -13,6 +13,7 @@ import type {
   SessionState,
 } from '../../shared/types';
 import { getBotConfig } from './configService';
+import { lookupMappingInDb } from '../bot/senderIdentity';
 
 // Lightweight in-memory stages for non-media admin/bug flows + backward compatibility
 export type SessionStage =
@@ -199,6 +200,7 @@ class SessionManager {
     qualityPreset?: QualityPreset;
     mediaSize?: number | null;
     durationSeconds?: number | null;
+    mediaHash?: string | null;
     ttlSeconds?: number;
   }): MediaSessionRecord {
     this.ensureRecovered();
@@ -215,8 +217,8 @@ class SessionManager {
         session_id, user_id, user_jid, chat_jid, original_message_id, prompt_message_id,
         input_media_type, source_platform, source_url, session_state, selected_mode,
         media_path, audio_path, audio_source, replacement_enabled, has_original_audio,
-        crop_mode, quality_preset, media_size, duration_seconds, created_at, expires_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'none', 0, ?, ?, ?, ?, ?, ?, ?, ?)
+        crop_mode, quality_preset, media_size, duration_seconds, media_hash, created_at, expires_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'none', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       sessionId,
       params.userId,
@@ -235,6 +237,7 @@ class SessionManager {
       params.qualityPreset || cfg.defaultQualityPreset || 'BALANCED',
       params.mediaSize ?? null,
       params.durationSeconds ?? null,
+      params.mediaHash ?? null,
       nowIso,
       expiresIso,
       nowIso
@@ -344,16 +347,22 @@ class SessionManager {
     this.ensureRecovered();
     this.pruneExpired();
     const db = getDb();
+    const mapped = lookupMappingInDb(userJid);
+    const userCandidates = Array.from(new Set([userJid, mapped.pnJid, mapped.lidJid].filter(Boolean) as string[]));
+    const chatMapped = lookupMappingInDb(chatJid);
+    const chatCandidates = Array.from(new Set([chatJid, chatMapped.pnJid, chatMapped.lidJid].filter(Boolean) as string[]));
+    const userPlaceholders = userCandidates.map(() => '?').join(', ');
+    const chatPlaceholders = chatCandidates.map(() => '?').join(', ');
     const rows = db
       .prepare(`
         SELECT s.*, u.phone as user_phone, u.push_name as user_push_name
         FROM media_sessions s
         LEFT JOIN users u ON s.user_id = u.id
-        WHERE s.user_jid = ? AND s.chat_jid = ?
+        WHERE s.user_jid IN (${userPlaceholders}) AND s.chat_jid IN (${chatPlaceholders})
           AND s.session_state IN ('MEDIA_RECEIVED', 'AWAITING_MEDIA_CHOICE', 'AWAITING_AUDIO', 'AWAITING_FINAL_CONFIRMATION', 'QUEUED', 'PROCESSING', 'UPLOADING', 'SENDING')
         ORDER BY s.updated_at DESC
       `)
-      .all(userJid, chatJid) as Array<Record<string, unknown>>;
+      .all(...userCandidates, ...chatCandidates) as Array<Record<string, unknown>>;
     return rows.map(mapSessionRow);
   }
 

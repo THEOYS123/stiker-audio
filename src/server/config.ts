@@ -63,7 +63,20 @@ export interface AppConfig {
   maxConcurrentJobsPerUser: number;
   cooldownSeconds: number;
   maxQueueSize: number;
+  maxFfmpegWorkers: number;
   retryMediaDir: string;
+  botLanguage: 'id' | 'en';
+  botPersonality: 'casual_id' | 'friendly' | 'formal';
+  botReplyStyle: 'natural' | 'concise' | 'structured';
+  botEmojiLevel: 'none' | 'low' | 'medium';
+  botResponseLength: 'short' | 'medium' | 'detailed';
+  baileysAutoUpdateEnabled: boolean;
+  baileysUpdateChannel: 'stable' | 'beta';
+  baileysAutoUpdateMode: 'patch' | 'minor' | 'manual';
+  baileysAutoDeploy: boolean;
+  baileysUpdateCheckIntervalHours: number;
+  baileysStagingRequired: boolean;
+  baileysAutoRollback: boolean;
 }
 
 const dataDir = resolveWritableDir(process.env.DATA_DIR, 'data');
@@ -75,7 +88,7 @@ const retryMediaDir = resolveWritableDir(path.join(dataDir, 'retry_media'), 'dat
 export const appConfig: AppConfig = {
   port: parsePositiveInt(process.env.PORT, 3000),
   nodeEnv: process.env.NODE_ENV || 'development',
-  appVersion: '1.2.0',
+  appVersion: '1.2.5',
   waPhoneNumber: (process.env.WA_PHONE_NUMBER || '').replace(/\D/g, ''),
   ownerJid: (process.env.OWNER_JID || process.env.ADMIN_JID || '').trim(),
   adminJid: (process.env.ADMIN_JID || process.env.OWNER_JID || '').trim(),
@@ -102,7 +115,45 @@ export const appConfig: AppConfig = {
   maxConcurrentJobsPerUser: parsePositiveInt(process.env.MAX_CONCURRENT_JOBS_PER_USER, 2),
   cooldownSeconds: parsePositiveInt(process.env.COOLDOWN_SECONDS, 3),
   maxQueueSize: parsePositiveInt(process.env.MAX_QUEUE_SIZE, 20),
+  maxFfmpegWorkers: Math.min(6, parsePositiveInt(process.env.MAX_FFMPEG_WORKERS, 2)),
   retryMediaDir,
+  botLanguage: process.env.BOT_LANGUAGE?.toLowerCase() === 'en' ? 'en' : 'id',
+  botPersonality:
+    process.env.BOT_PERSONALITY === 'formal'
+      ? 'formal'
+      : process.env.BOT_PERSONALITY === 'friendly'
+        ? 'friendly'
+        : 'casual_id',
+  botReplyStyle:
+    process.env.BOT_REPLY_STYLE === 'concise'
+      ? 'concise'
+      : process.env.BOT_REPLY_STYLE === 'structured'
+        ? 'structured'
+        : 'natural',
+  botEmojiLevel:
+    process.env.BOT_EMOJI_LEVEL === 'none'
+      ? 'none'
+      : process.env.BOT_EMOJI_LEVEL === 'medium'
+        ? 'medium'
+        : 'low',
+  botResponseLength:
+    process.env.BOT_RESPONSE_LENGTH === 'medium'
+      ? 'medium'
+      : process.env.BOT_RESPONSE_LENGTH === 'detailed'
+        ? 'detailed'
+        : 'short',
+  baileysAutoUpdateEnabled: parseBoolEnv(process.env.BAILEYS_AUTO_UPDATE_ENABLED, true),
+  baileysUpdateChannel: process.env.BAILEYS_UPDATE_CHANNEL === 'beta' ? 'beta' : 'stable',
+  baileysAutoUpdateMode:
+    process.env.BAILEYS_AUTO_UPDATE_MODE === 'minor'
+      ? 'minor'
+      : process.env.BAILEYS_AUTO_UPDATE_MODE === 'manual'
+        ? 'manual'
+        : 'patch',
+  baileysAutoDeploy: parseBoolEnv(process.env.BAILEYS_AUTO_DEPLOY, true),
+  baileysUpdateCheckIntervalHours: parsePositiveInt(process.env.BAILEYS_UPDATE_CHECK_INTERVAL_HOURS, 24),
+  baileysStagingRequired: parseBoolEnv(process.env.BAILEYS_STAGING_REQUIRED, true),
+  baileysAutoRollback: parseBoolEnv(process.env.BAILEYS_AUTO_ROLLBACK, true),
 };
 
 export function validateSoundStickerConfig(cfg: AppConfig = appConfig): { valid: boolean; errors: string[] } {

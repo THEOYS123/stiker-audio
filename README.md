@@ -1,20 +1,28 @@
-# STICKER SOUND BOT v1.2.0
+# STICKER SOUND BOT v1.2.5
 
-**Advanced WhatsApp Sound Sticker Maker & Management System** — Sistem bot WhatsApp otomatis untuk pembuatan **Static Sticker**, **Animated Sticker**, dan **Native WhatsApp Sound Sticker** (Field `134` / `StickerMessage` Field `24/25/26`) dari video, gambar, audio/voice note, serta URL multi-platform, dilengkapi Media Confirmation System, Session Manager persisten SQLite, Dashboard Administrasi, Multi-Admin RBAC, Analitik Pengguna, Broadcast, Bug Report, dan Railway Deployment.
+**Advanced WhatsApp Sound Sticker Maker & Management System** — Sistem bot WhatsApp otomatis untuk pembuatan **Static Sticker**, **Animated Sticker**, dan **Native WhatsApp Sound Sticker** (Field `134` / `StickerMessage` Field `24/25/26`) dari video, gambar, audio/voice note, serta URL multi-platform, dilengkapi Media Confirmation System, Session Manager persisten SQLite, Admin Identity PN+LID Resolver, Smart Baileys Update & WA Compatibility Manager, Smart Health Monitor, Bahasa Indonesia Santai Natural, Dashboard Administrasi, Multi-Admin RBAC, Analitik Pengguna, Broadcast, Bug Report, dan Railway Deployment.
 
 ---
 
-## Pembaruan Utama v1.2.0
+## Pembaruan Utama v1.2.5
 
-- **Media Confirmation System**: Setiap media masuk disimpan sementara di SQLite session (`AWAITING_MEDIA_CHOICE`) agar pengguna memilih output terlebih dahulu:
-  - Video: `1` Animated Sticker, `2` Sound Sticker (audio asli), `3` Sound Sticker + Audio Baru, atau `batal`.
-  - Gambar: `1` Static Sticker, `2` Sound Sticker + Audio, atau `batal`.
-- **Perbaikan Total Audio Replacement (`AWAITING_AUDIO`)**: Memilih opsi `3` memisahkan audio asli video (`-an`) dan menerima audio pengganti melalui reply ke pesan media asli, reply ke pesan prompt, maupun upload audio langsung jika hanya 1 sesi `AWAITING_AUDIO` aktif. Tidak pernah jatuh ke fallback `NO_PENDING_MEDIA_AUDIO_REPLY` selama sesi menunggu audio masih aktif.
-- **Persistent Smart Session Manager**: Disimpan di SQLite (`media_sessions`), tahan restart/redeploy, mendukung pemulihan sesi saat startup (`recoverSessionsOnStartup`), dan TTL dapat diatur (default `900s` / 15 menit).
-- **Perintah Tanpa Prefix & Berprefix**: Mendukung perintah tanpa awalan maupun dengan `!` atau `.` (`menu`, `start`, `potong`, `crop`, `kualitas`, `progress`, `riwayat`, `ulangi`, `batal`, `bug`, dll.) dengan pencocokan di awal pesan agar tidak salah pemicu di tengah kalimat.
-- **Kustomisasi Media & Retry**: Pemangkasan durasi (`potong 00:01-00:05`), mode crop (`FIT`, `FILL`, `CENTER`), preset kualitas (`SMALL`, `BALANCED`, `HIGH`), validasi audio FFprobe, status progres yang diedit di pesan yang sama, dan perintah `ulangi` untuk mencoba ulang job gagal.
-- **Modular Multi-Platform Provider Architecture**: Provider terstruktur (`tiktok`, `direct-media`, `youtube`, `instagram`, `facebook`, `twitter`, `pinterest`) dengan kemampuan jujur (`SUPPORTED`, `METADATA_ONLY`, `UNSUPPORTED`) tanpa bypass palsu, serta kontrol on/off per provider dari dashboard.
-- **Native Sound Sticker Engine Telemetry & Self-Test**: Pengiriman **1 pesan Native Sound Sticker** (Baileys `7.0.0` + `scripts/patch-baileys.mjs` untuk protobuf Field `134` & `StickerMessage` `24/25/26`), mode strict native tanpa fallback diam-diam, serta endpoint self-test dan pencatatan telemetri sukses/gagal.
+- **Perbaikan Total Autentikasi Admin (PN + LID)**: Resolusi identitas pengirim terpadu (`@s.whatsapp.net`, `@lid`, `participantAlt`/`remoteJidAlt`, `signalRepository.lidMapping`, dan tabel SQLite `pn_lid_mappings`) sehingga admin yang ditambahkan lewat `addadmin` selalu dikenali di DM maupun grup. Dilengkapi perintah diagnostik aman `!admincheck` khusus Owner.
+- **Smart Baileys Auto Update & WA Web Auto Compatibility**: Rantai fallback versi WA Web 4-tier (`fetchLatestWaWebVersion` → `fetchLatestBaileysVersion` → `last_known_working` → default maintainer), deteksi protocol mismatch (`405`/`426`/outdated), rollback non-destruktif tanpa menyentuh `data/auth/` atau data SQLite, GitHub Actions workflow `.github/workflows/baileys-update-check.yml`, serta perintah Owner `!updatecheck`, `!updatehistory`, dan `!updatehealth`.
+- **Natural Gen Z Indonesian Conversation Engine**: Bahasa respons lebih santai, luwes, dan manusiawi (*aku/kamu/sip/oke/mantap*), pembatasan emoji (`<= 2` di mode `low`), jawaban jujur saat ditanya apakah ini bot/manusia, nada serius untuk error/keamanan/admin, dan pengaturan kepribadian di Dashboard Settings.
+- **Startinfo Auto Activation**: Pengguna baru otomatis aktif menerima info update (`announcement_opt_in = 1`) dengan catatan *stopinfo* di pesan selamat datang pertama; migrasi database mengisi baris `NULL` lama menjadi `1` sambil menghormati opt-out `0` yang sudah ada.
+- **Smart Health Monitoring & Bounded Queue**: Perintah `health` untuk mengecek WhatsApp runtime, antrean worker FFmpeg (`MAX_FFMPEG_WORKERS`), kesiapan media engine & disk, integritas SQLite (`PRAGMA quick_check`), alert Owner otomatis, serta guard duplikasi pesan & hash media SHA-256.
+- **Dashboard Updates & Health**: Tab baru **Updates & Health** untuk memeriksa update Baileys, status kompatibilitas WA Web, diagnostik PN/LID admin, riwayat update, dan rollback aman.
+
+---
+
+## Fitur Inti v1.2.x yang Dipertahankan
+
+- **Media Confirmation System**: Setiap video/gambar masuk ke sesi `AWAITING_MEDIA_CHOICE` (Video: `1` Animated, `2` Sound Sticker, `3` Sound Sticker + Audio Baru; Gambar: `1` Static, `2` Sound Sticker + Audio).
+- **Audio Replacement (`AWAITING_AUDIO`)**: Opsi `3` memisahkan audio asli (`-an`) dan menerima audio pengganti via reply pesan media asli, reply prompt, atau upload langsung.
+- **Persistent Smart Session Manager**: Disimpan di SQLite (`media_sessions`), tahan restart/redeploy (`SESSION_TTL_SECONDS=900`).
+- **Perintah Tanpa Prefix & Berprefix**: Mendukung tanpa awalan maupun `!` / `.` (`menu`, `start`, `potong`, `crop`, `kualitas`, `progress`, `riwayat`, `ulangi`, `batal`, `health`, `bug`, `startinfo`, `stopinfo`, dll.).
+- **Modular Multi-Platform Provider Architecture**: Provider terstruktur (`tiktok`, `direct-media`, `youtube`, `instagram`, `facebook`, `twitter`, `pinterest`) beserta kontrol on/off dari dashboard.
+- **Native Sound Sticker Engine**: Pengiriman 1 pesan Native Sound Sticker (Baileys `7.0.0` + `scripts/patch-baileys.mjs` untuk Field `134` & `StickerMessage` `24/25/26`).
 
 ---
 
@@ -26,26 +34,23 @@
   - **QR Fallback**: Tersedia di dashboard dan event koneksi.
   - **Persistent Auth**: Disimpan di `AUTH_DIR` (`/app/data/auth` pada Railway Volume).
 - **Media Engine**:
-  - **FFmpeg (`libwebp_anim` + `libopus`) + FFprobe**: Animated WebP 512×512 tanpa audio stream, konversi audio 1-pass / 2-pass WAV → OGG/Opus (`audio/ogg; codecs=opus`), deteksi stream audio, dan trim presisi.
+  - **FFmpeg (`libwebp_anim` + `libopus`) + FFprobe**: Animated WebP 512×512 tanpa audio stream, konversi audio OGG/Opus (`audio/ogg; codecs=opus`), deteksi stream audio, dan trim presisi.
   - **Sharp**: Gambar statis WebP 512×512 + injeksi metadata EXIF stiker WhatsApp.
-- **Database**: SQLite (`better-sqlite3`, WAL mode) di `DATA_DIR/bot.db` dengan tabel `users`, `admins`, `sticker_jobs`, `media_jobs`, `media_sessions`, `provider_status`, `sticker_user_settings`, `native_engine_telemetry`, `bug_reports`, `broadcasts`, `bot_config`, `audit_logs`, dan `dashboard_auth`.
+- **Database**: SQLite (`better-sqlite3`, WAL mode) di `DATA_DIR/bot.db` termasuk tabel `pn_lid_mappings`, `update_history`, `system_update_state`, `health_alerts`, `users`, `admins`, `sticker_jobs`, `media_sessions`, `provider_status`, `native_engine_telemetry`, `bug_reports`, `broadcasts`, `bot_config`, `audit_logs`, dan `dashboard_auth`.
 
 ---
 
 ## Struktur Proyek
 
-- `server.ts` — Entrypoint tunggal (Express HTTP server + Vite/static dashboard + Baileys bot + recovery sesi startup).
+- `server.ts` — Entrypoint tunggal (Express HTTP server + Vite/static dashboard + Baileys bot + recovery sesi & jadwal update/health).
 - `scripts/patch-baileys.mjs` — Patch protobuf & relay Baileys `7.0.0` untuk Field `134` / `StickerMessage` `24/25/26`.
-- `src/server/config.ts` — Konfigurasi environment & path Railway Volume.
-- `src/server/db/database.ts` — Skema SQLite WAL, migrasi kolom idempoten, backup, & retention cleanup.
+- `src/services/update/` — Update checker, validator, compatibility manager, rollback manager, logger, dan orkestrator (`update.manager.ts`).
 - `src/services/soundSticker/` — Compatibility verifier, protobuf builder/decoder, encoder, validator, sender, dan service telemetri.
-- `src/services/providers/` — Modular multi-platform provider registry (`tiktok`, `direct-media`, `youtube`, `instagram`, `facebook`, `twitter`, `pinterest`).
-- `src/server/media/` — Proteksi SSRF (`security.ts`), bridge URL downloader (`tiktokProvider.ts`), & processor Sharp/FFmpeg (`mediaProcessor.ts`).
-- `src/server/bot/` — Pairing & connection manager (`connectionManager.ts`), command parser (`commandParser.ts`), command handler (`commandHandler.ts`), & message handler (`messageHandler.ts`).
-- `src/server/services/` — Persistent session manager (`sessionService.ts`), multi-admin RBAC (`adminService.ts`), user/job analytics (`userService.ts`), broadcast (`broadcastService.ts`), bug report (`bugReportService.ts`), & konfigurasi (`configService.ts`).
-- `src/server/routes/` — Auth dashboard (`auth.ts`) & REST API (`api.ts`).
-- `src/components/` — Dashboard administrator React + TypeScript + Tailwind CSS (Overview, Sessions & Providers, Users & Analytics, Admins & RBAC, Broadcast, Bug Reports, Settings).
-- `tests/` — Suite pengujian terisolasi (`tests/core.test.ts` & `tests/v1_2_regressions.test.ts`).
+- `src/services/providers/` — Modular multi-platform provider registry.
+- `src/server/bot/` — Pairing & connection manager (`connectionManager.ts`), sender PN/LID resolver (`senderIdentity.ts`), engine bahasa (`conversation.ts`), parser (`commandParser.ts`), command handler (`commandHandler.ts`), & message handler (`messageHandler.ts`).
+- `src/server/services/` — Session manager, multi-admin RBAC (`adminService.ts`), user/job analytics, health monitor (`healthService.ts`), bounded job queue (`jobQueueService.ts`), broadcast, bug report, & konfigurasi.
+- `src/components/` — Dashboard administrator React + TypeScript + Tailwind CSS (Overview, Sessions & Providers, Updates & Health, Users & Analytics, Admins & RBAC, Broadcast, Bug Reports, Settings).
+- `tests/` — Suite pengujian terisolasi (`tests/core.test.ts`, `tests/v1_2_regressions.test.ts`, `tests/v1_2_5_regressions.test.ts`).
 
 ---
 
@@ -78,22 +83,16 @@
    - Mount Path: `/app/data`
    - Menyimpan kredensial WhatsApp (`/app/data/auth`), database SQLite (`/app/data/bot.db`), backup, dan cache retry sementara.
 3. **Atur Environment Variables**:
-   - `PORT=3000`
-   - `NODE_ENV=production`
-   - `WA_PHONE_NUMBER=628xxxxxxxxxx` (format internasional tanpa `+`)
-   - `OWNER_JID=628xxxxxxxxxx@s.whatsapp.net`
-   - `DASHBOARD_USERNAME=admin`
-   - `DASHBOARD_PASSWORD=password_kuat_anda`
-   - `DATA_DIR=/app/data`
-   - `AUTH_DIR=/app/data/auth`
-   - `TEMP_DIR=/tmp/sticker-bot`
-   - `SESSION_TTL_SECONDS=900`
-   - `MEDIA_CONFIRMATION_ENABLED=true`
-   - `SOUND_STICKERS_ENABLED=true`
-   - `SOUND_STICKER_ALLOW_FALLBACK=false`
-   - `MAX_CONCURRENT_JOBS_PER_USER=2`
-   - `COOLDOWN_SECONDS=3`
-   - `MAX_QUEUE_SIZE=20`
+   - `PORT=3000`, `NODE_ENV=production`
+   - `WA_PHONE_NUMBER=628xxxxxxxxxx`, `OWNER_JID=628xxxxxxxxxx@s.whatsapp.net`
+   - `DASHBOARD_USERNAME=admin`, `DASHBOARD_PASSWORD=password_kuat_anda`
+   - `DATA_DIR=/app/data`, `AUTH_DIR=/app/data/auth`, `TEMP_DIR=/tmp/sticker-bot`
+   - `SESSION_TTL_SECONDS=900`, `MEDIA_CONFIRMATION_ENABLED=true`
+   - `SOUND_STICKERS_ENABLED=true`, `SOUND_STICKER_ALLOW_FALLBACK=false`
+   - `MAX_CONCURRENT_JOBS_PER_USER=2`, `MAX_FFMPEG_WORKERS=2`, `COOLDOWN_SECONDS=3`, `MAX_QUEUE_SIZE=20`
+   - `BOT_PERSONALITY=casual_id`, `BOT_EMOJI_LEVEL=low`, `BOT_RESPONSE_LENGTH=medium`
+   - `BAILEYS_AUTO_UPDATE_MODE=auto_patch`, `BAILEYS_UPDATE_CHECK_INTERVAL_MINUTES=360`
+   - `BAILEYS_ALLOW_MAJOR_AUTO_UPDATE=false`, `BAILEYS_AUTO_FALLBACK_WA_VERSION=true`
 4. **Deploy & Pairing**:
    - Railway menjalankan `Dockerfile` & `railway.toml` (`npm run build`, `npm start`, healthcheck `GET /health`).
    - Buka Dashboard → **Overview & Pairing** untuk mengambil **Pairing Code** 8 karakter atau scan QR fallback.

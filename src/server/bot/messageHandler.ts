@@ -39,7 +39,24 @@ import {
 } from '../services/userService';
 import { providerRegistry } from '../../services/providers/provider.registry';
 import { processAndSendSoundSticker } from '../../services/soundSticker/soundSticker.service';
-import type { MediaSessionRecord, SessionSelectedMode, UserRecord } from '../../shared/types';
+import type { BotConfig, MediaSessionRecord, SessionSelectedMode, UserRecord } from '../../shared/types';
+import { resolveSenderIdentity, type SenderIdentity } from './senderIdentity';
+import {
+  formatAwaitingAudioPrompt,
+  formatBotIdentityReply,
+  formatImageChoicePrompt,
+  formatProcessingText,
+  formatSeriousErrorReply,
+  formatVideoChoicePrompt,
+  formatWelcomeNoticeSuffix,
+  isBotIdentityQuestion,
+} from './conversation';
+import {
+  checkDuplicateMediaHash,
+  claimInboundMessageId,
+  computeBufferHash,
+  jobQueueService,
+} from '../services/jobQueueService';
 import { handleBotCommand } from './commandHandler';
 import { parseTrimRange } from './commandParser';
 
@@ -120,45 +137,23 @@ function parseChoiceNumber(rawText: string): 1 | 2 | 3 | null {
 }
 
 function formatVideoChoiceMenu(params: {
+  cfg: BotConfig;
   hasOriginalAudio: boolean;
   ttlMinutes: number;
   maxDuration: number;
   cropMode: string;
   qualityPreset: string;
 }): string {
-  const audioHint = params.hasOriginalAudio
-    ? ''
-    : '\n_(Catatan: Video ini tidak memiliki suara asli, pilih 1 untuk Animated Sticker atau 3 untuk menambahkan audio baru.)_\n';
-
-  return (
-    `🎬 *VIDEO BERHASIL DITERIMA!*\n\n` +
-    `Mau dibuat menjadi apa?\n\n` +
-    `1. *Animated Sticker*\n` +
-    `   Video menjadi stiker animasi tanpa suara.\n\n` +
-    `2. *Sound Sticker*\n` +
-    `   Menggunakan suara asli dari video.${params.hasOriginalAudio ? '' : ' _(tidak tersedia — video tanpa suara)_'}\n\n` +
-    `3. *Sound Sticker + Audio Baru*\n` +
-    `   Mengganti suara asli video dengan audio baru yang kamu kirimkan.\n` +
-    audioHint +
-    `\nBalas angka *1*, *2*, atau *3*.\n` +
-    `_Opsional sebelum memilih: potong 00:02-00:05 · crop fit/fill/center · kualitas small/balanced/high_\n` +
-    `_Setelan aktif: Crop ${params.cropMode} · Kualitas ${params.qualityPreset} · Maks ${params.maxDuration}s · Berlaku ${params.ttlMinutes} menit._\n` +
-    `Ketik *batal* untuk membatalkan proses.`
-  );
+  return formatVideoChoicePrompt(params);
 }
 
-function formatImageChoiceMenu(params: { ttlMinutes: number; cropMode: string; qualityPreset: string }): string {
-  return (
-    `️ *GAMBAR BERHASIL DITERIMA.*\n\n` +
-    `Mau dibuat menjadi apa?\n\n` +
-    `1. *Static Sticker*\n` +
-    `   Gambar menjadi stiker WhatsApp.\n\n` +
-    `2. *Sound Sticker*\n` +
-    `   Tambahkan file audio atau voice note agar stiker bersuara.\n\n` +
-    `Balas angka *1* atau *2*.\n` +
-    `_Opsional: crop fit/fill/center · kualitas small/balanced/high (aktif: ${params.cropMode} / ${params.qualityPreset}, berlaku ${params.ttlMinutes} menit)._\n` +
-    `Ketik *batal* untuk membatalkan proses.`
-  );
+function formatImageChoiceMenu(params: {
+  cfg: BotConfig;
+  ttlMinutes: number;
+  cropMode: string;
+  qualityPreset: string;
+}): string {
+  return formatImageChoicePrompt(params);
 }
 
 function checkRateAndConcurrencyLimits(userId: string): { ok: true } | { ok: false; message: string } {
@@ -213,13 +208,37 @@ export async function handleIncomingMessages(sock: WASocket, messages: WAMessage
     if (!msg.message || msg.key.fromMe) continue;
     const chatJid = msg.key.remoteJid;
     if (!chatJid || chatJid === 'status@broadcast') continue;
+    if (!claimInboundMessageId(msg.key.id)) continue;
 
-    const senderJid = msg.key.participant || chatJid;
+    let senderIdentity: SenderIdentity;
+    try {
+      senderIdentity = await resolveSenderIdentity(msg, sock);
+    } catch {
+      const rawSender = msg.key.participant || chatJid;
+      senderIdentity = {
+        chatJid,
+        chatType: 'unknown',
+        rawSenderJid: rawSender,
+        normalizedRawJid: rawSender,
+        pnJid: null,
+        lidJid: null,
+        phone: null,
+        addressingMode: msg.key.addressingMode || null,
+        canonicalJid: rawSender,
+        candidateJids: [rawSender],
+        resolutionSource: 'fallback',
+      };
+    }
+
+    const senderJid = senderIdentity.canonicalJid;
     const pushName = msg.pushName || null;
 
     try {
       const { user } = upsertUserInteraction({
         jid: senderJid,
+        pnJid: senderIdentity.pnJid,
+        lidJid: senderIdentity.lidJid,
+        phone: senderIdentity.phone,
         pushName,
         incrementUsage: true,
       });
@@ -228,15 +247,18 @@ export async function handleIncomingMessages(sock: WASocket, messages: WAMessage
 
       const cfg = getBotConfig();
 
-      // Auto welcome on first interaction (without needing `start` command)
+      // Auto welcome on first interaction (with automatic startinfo announcement notice)
       if (!user.welcomeSent) {
         markWelcomeSent(user.id);
-        const welcomeText = renderTemplatePlaceholders(cfg.welcomeMessage, {
+        let welcomeText = renderTemplatePlaceholders(cfg.welcomeMessage, {
           pushName: user.pushName,
           phone: user.phone,
           botName: cfg.botName,
           version: appConfig.appVersion,
         });
+        if (!/stopinfo/i.test(welcomeText)) {
+          welcomeText = `${welcomeText}\n\n${formatWelcomeNoticeSuffix(cfg)}`;
+        }
         await sock.sendMessage(chatJid, { text: welcomeText });
       }
 
@@ -254,11 +276,17 @@ export async function handleIncomingMessages(sock: WASocket, messages: WAMessage
           msg,
           chatJid,
           senderJid,
+          senderIdentity,
           user,
           rawText,
           onRetryJob: retryLatestFailedJob,
         });
         if (handled) continue;
+
+        if (isBotIdentityQuestion(rawText)) {
+          await sendStatusMsg(sock, chatJid, formatBotIdentityReply(cfg, appConfig.appVersion), msg);
+          continue;
+        }
       }
 
       if (cfg.maintenanceMode) {
@@ -335,7 +363,7 @@ export async function handleIncomingMessages(sock: WASocket, messages: WAMessage
           await sendStatusMsg(
             sock,
             chatJid,
-            `✅ Terima kasih ya. Laporan bug kamu tercatat dengan ID *${created.bugId}* (${created.category}).\nKetik *myreports* untuk memantau statusnya.`,
+            `✅ Terima kasih! Laporan bug kamu tercatat dengan ID *${created.bugId}* (${created.category}).\nKetik *myreports* untuk memantau statusnya.`,
             msg
           );
           continue;
@@ -454,7 +482,7 @@ export async function handleUserChoiceSelection(params: {
         await sendStatusMsg(
           sock,
           chatJid,
-          '⚠️ Video ini engga memiliki suara asli.\nBalas *1* untuk *Animated Sticker*, *3* untuk *Sound Sticker + Audio Baru*, atau *batal*.',
+          '⚠️ Video ini tidak memiliki suara asli.\nBalas *1* untuk *Animated Sticker*, *3* untuk *Sound Sticker + Audio Baru*, atau *batal*.',
           msg
         );
         return;
@@ -474,7 +502,7 @@ export async function handleUserChoiceSelection(params: {
       const prompt = await sendStatusMsg(
         sock,
         chatJid,
-        `🎵 udah siap nih. Sekarang kirimkan *audio* atau *voice note* untuk mengganti suara video ini.\n\nKamu bisa langsung mengirim audio, atau membalas pesan ini / video sebelumnya.\n_Sesi berlaku ${ttlMin} menit · Ketik *batal* untuk membatalkan._`,
+        formatAwaitingAudioPrompt(cfg, 'replace', ttlMin),
         msg
       );
       sessionManager.updateMediaSession(session.sessionId, {
@@ -505,7 +533,7 @@ export async function handleUserChoiceSelection(params: {
       const prompt = await sendStatusMsg(
         sock,
         chatJid,
-        `🎵 udah siap nih. Sekarang kirimkan *audio* atau *voice note* yang ingin digabungkan dengan gambar ini.\n\nKamu bisa langsung mengirim audio, atau membalas pesan ini / gambar sebelumnya.\n_Sesi berlaku ${ttlMin} menit · Ketik *batal* untuk membatalkan._`,
+        formatAwaitingAudioPrompt(cfg, 'image', ttlMin),
         msg
       );
       sessionManager.updateMediaSession(session.sessionId, {
@@ -522,7 +550,7 @@ export async function handleUserChoiceSelection(params: {
     await sendStatusMsg(
       sock,
       chatJid,
-      'ℹ️ Untuk gambar, silakan pilih angka *1* (Static Sticker) atau *2* (Sound Sticker), atau ketik *batal*.',
+      'Buat gambar, balas angka *1* (Static Sticker) atau *2* (Sound Sticker) aja ya, atau ketik *batal*.',
       msg
     );
   }
@@ -563,7 +591,19 @@ async function handleIncomingVideo(params: {
     const buffer = await fetchIncomingMediaBuffer(msg, sock);
 
     if (buffer.length > maxBytes) {
-      throw new Error(`Ukuran video nya udh melebihi batas ${cfg.maxVideoSizeMb} MB. ga terima? bobo aja.`);
+      throw new Error(`Ukuran video melebihi batas ${cfg.maxVideoSizeMb} MB.`);
+    }
+
+    const mediaHash = computeBufferHash(buffer);
+    const dupCheck = checkDuplicateMediaHash({ userId: user.id, mediaHash });
+    if (dupCheck.isDuplicate) {
+      await updateProgressMsg(
+        sock,
+        chatJid,
+        ack?.key,
+        `ℹ️ ${dupCheck.reason} Balas pesan pilihan sebelumnya atau ketik *batal* kalau mau mulai ulang.`
+      );
+      return;
     }
 
     const tempVideoPath = resolveConfinedTempPath(
@@ -591,6 +631,7 @@ async function handleIncomingVideo(params: {
       qualityPreset: settings.preferredQuality,
       mediaSize: buffer.length,
       durationSeconds: probe.durationSeconds,
+      mediaHash,
     });
 
     // Optional inline trim if user added `potong 00:02-00:05` in the video caption
@@ -625,6 +666,7 @@ async function handleIncomingVideo(params: {
     }
 
     const menuText = formatVideoChoiceMenu({
+      cfg,
       hasOriginalAudio: probe.hasAudio,
       ttlMinutes: Math.max(1, Math.round(cfg.sessionTtlSeconds / 60)),
       maxDuration: cfg.maxStickerDuration,
@@ -644,7 +686,7 @@ async function handleIncomingVideo(params: {
     }
   } catch (err) {
     const errMsg = sanitizeErrorMessage(err);
-    await sendStatusMsg(sock, chatJid, `❌ Gagal membaca video: ${errMsg}`, msg);
+    await sendStatusMsg(sock, chatJid, formatSeriousErrorReply(cfg, errMsg), msg);
   }
 }
 
@@ -684,6 +726,18 @@ async function handleIncomingImage(params: {
       throw new Error(`Ukuran gambar melebihi batas ${cfg.maxImageSizeMb} MB.`);
     }
 
+    const mediaHash = computeBufferHash(buffer);
+    const dupCheck = checkDuplicateMediaHash({ userId: user.id, mediaHash });
+    if (dupCheck.isDuplicate) {
+      await sendStatusMsg(
+        sock,
+        chatJid,
+        `ℹ️ ${dupCheck.reason} Balas pesan pilihan sebelumnya atau ketik *batal* kalau mau mulai ulang.`,
+        msg
+      );
+      return;
+    }
+
     const tempImgPath = resolveConfinedTempPath(
       `sess_img_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.bin`
     );
@@ -703,6 +757,7 @@ async function handleIncomingImage(params: {
       cropMode: settings.preferredCrop,
       qualityPreset: settings.preferredQuality,
       mediaSize: buffer.length,
+      mediaHash,
     });
 
     if (!cfg.mediaConfirmationEnabled) {
@@ -719,7 +774,7 @@ async function handleIncomingImage(params: {
       const promptMsg = await sendStatusMsg(
         sock,
         chatJid,
-        '🎵 Gambar nya udh diterima! tinggal Kirim file audio atau voice note yang mau di jadiin Sound Sticker.',
+        formatAwaitingAudioPrompt(cfg, 'image', Math.max(1, Math.round(cfg.sessionTtlSeconds / 60))),
         msg
       );
       sessionManager.updateMediaSession(session.sessionId, {
@@ -732,6 +787,7 @@ async function handleIncomingImage(params: {
     }
 
     const menuText = formatImageChoiceMenu({
+      cfg,
       ttlMinutes: Math.max(1, Math.round(cfg.sessionTtlSeconds / 60)),
       cropMode: settings.preferredCrop,
       qualityPreset: settings.preferredQuality,
@@ -742,7 +798,7 @@ async function handleIncomingImage(params: {
     }
   } catch (err) {
     const errMsg = sanitizeErrorMessage(err);
-    await sendStatusMsg(sock, chatJid, `❌ Gagal membaca gambar: ${errMsg}`, msg);
+    await sendStatusMsg(sock, chatJid, formatSeriousErrorReply(cfg, errMsg), msg);
   }
 }
 
@@ -803,7 +859,7 @@ async function handleIncomingAudio(params: {
     await sendStatusMsg(
       sock,
       chatJid,
-      '⏰ kan gw udah bilangin ganteng/cantik, jadinya Sesi media sebelumnya sudah kedaluwarsa. Kirim ulang video atau gambar terlebih dahulu ya.',
+      '⏰ Sesi media sebelumnya sudah kedaluwarsa. Kirim ulang video atau gambar terlebih dahulu ya.',
       msg
     );
     return;
@@ -859,7 +915,7 @@ async function handleIncomingUrl(params: {
     return;
   }
 
-  const ack = await sendStatusMsg(sock, chatJid, 'Wait ya bot lagi mendeteksi dan memeriksa link media nya ...', msg);
+  const ack = await sendStatusMsg(sock, chatJid, '🔎 Mendeteksi dan memeriksa link media...', msg);
   const outcome = await providerRegistry.resolveUrl(url);
 
   if (!outcome.ok || !outcome.media) {
@@ -868,14 +924,14 @@ async function handleIncomingUrl(params: {
       chatJid,
       ack?.key,
       outcome.reason ||
-        'Maaf nih, sumber link ini belum mendukung pengambilan video secara langsung. Kamu bisa mengirimkan file video aslinya melalui WhatsApp.'
+        'Maaf, sumber link ini belum mendukung pengambilan video secara langsung. Kamu bisa mengirimkan file video aslinya melalui WhatsApp.'
     );
     if (!ack?.key) {
       await sendStatusMsg(
         sock,
         chatJid,
         outcome.reason ||
-          'Maaf nih, sumber link ini belum mendukung pengambilan video secara langsung. Kamu bisa mengirimkan file video aslinya melalui WhatsApp.',
+          'Maaf, sumber link ini belum mendukung pengambilan video secara langsung. Kamu bisa mengirimkan file video aslinya melalui WhatsApp.',
         msg
       );
     }
@@ -924,6 +980,7 @@ async function handleIncomingUrl(params: {
       }
 
       const menuText = formatImageChoiceMenu({
+        cfg,
         ttlMinutes: Math.max(1, Math.round(cfg.sessionTtlSeconds / 60)),
         cropMode: settings.preferredCrop,
         qualityPreset: settings.preferredQuality,
@@ -991,6 +1048,7 @@ async function handleIncomingUrl(params: {
       }
 
       const menuText = formatVideoChoiceMenu({
+        cfg,
         hasOriginalAudio: hasAudio,
         ttlMinutes: Math.max(1, Math.round(cfg.sessionTtlSeconds / 60)),
         maxDuration: cfg.maxStickerDuration,
@@ -1044,6 +1102,9 @@ export async function executeMediaSessionJob(params: {
   const jobOutputType =
     mode === 'static_sticker' ? 'static_sticker' : mode === 'animated_sticker' ? 'animated_sticker' : 'sound_sticker';
 
+  const mediaBuffer = fs.readFileSync(session.mediaPath);
+  const mediaHash = computeBufferHash(mediaBuffer);
+
   const job = createStickerJob({
     sessionId: session.sessionId,
     userId: session.userId,
@@ -1054,175 +1115,184 @@ export async function executeMediaSessionJob(params: {
     audioMode: session.audioSource,
     soundEnabled: isSound,
     inputFileSize: session.mediaSize,
-    status: 'PROCESSING',
+    status: 'QUEUED',
     trimRange,
     cropMode: session.cropMode,
     qualityPreset: session.qualityPreset,
+    mediaHash,
   });
 
   const controller = new AbortController();
   sessionManager.registerAbortController(session.sessionId, controller);
   sessionManager.updateMediaSession(session.sessionId, {
-    sessionState: 'PROCESSING',
+    sessionState: 'QUEUED',
     jobId: job.jobId,
   });
 
+  const seed = job.jobId.charCodeAt(job.jobId.length - 1);
   let progressKey = existingProgressKey;
   if (!progressKey) {
-    const initialMsg = await sendStatusMsg(sock, chatJid, 'Media diterima, mulai memproses...', msg);
+    const initialMsg = await sendStatusMsg(sock, chatJid, formatProcessingText(cfg, 'received', seed), msg);
     progressKey = initialMsg?.key;
   } else {
-    await updateProgressMsg(sock, chatJid, progressKey, 'Media diterima, mulai memproses...');
+    await updateProgressMsg(sock, chatJid, progressKey, formatProcessingText(cfg, 'received', seed));
   }
 
   try {
-    const mediaBuffer = fs.readFileSync(session.mediaPath);
-    const audioBuffer = session.audioPath && fs.existsSync(session.audioPath) ? fs.readFileSync(session.audioPath) : undefined;
+    return await jobQueueService.enqueue(async () => {
+      updateJobStageStatus(job.jobId, 'PROCESSING');
+      sessionManager.updateMediaSession(session.sessionId, { sessionState: 'PROCESSING' });
 
-    if (controller.signal.aborted) {
-      throw new Error('Proses dibatalkan oleh pengguna.');
-    }
+      const audioBuffer =
+        session.audioPath && fs.existsSync(session.audioPath) ? fs.readFileSync(session.audioPath) : undefined;
 
-    if (mode === 'static_sticker') {
-      await updateProgressMsg(sock, chatJid, progressKey, '🧩 Membuat stiker gambar 512×512...');
-      const staticRes = await imageToWebpSticker(mediaBuffer, {
-        packName: cfg.botName,
-        cropMode: session.cropMode,
-        qualityPreset: session.qualityPreset,
-      });
+      if (controller.signal.aborted) {
+        throw new Error('Proses dibatalkan oleh pengguna.');
+      }
 
-      updateJobStageStatus(job.jobId, 'SENDING');
-      sessionManager.updateMediaSession(session.sessionId, { sessionState: 'SENDING' });
-      await updateProgressMsg(sock, chatJid, progressKey, 'Otw kirim stiker nya nih...');
-      await sock.sendMessage(chatJid, { sticker: staticRes.webpBuffer }, { quoted: msg });
+      if (mode === 'static_sticker') {
+        await updateProgressMsg(sock, chatJid, progressKey, formatProcessingText(cfg, 'webp', seed));
+        const staticRes = await imageToWebpSticker(mediaBuffer, {
+          packName: cfg.botName,
+          cropMode: session.cropMode,
+          qualityPreset: session.qualityPreset,
+        });
 
-      const previewPath = saveStickerPreview(job.jobId, staticRes.webpBuffer);
-      completeStickerJob({
-        jobId: job.jobId,
-        status: 'SUCCESS',
-        outputType: 'static_sticker',
-        audioMode: 'none',
-        soundMode: 'none',
-        outputFileSize: staticRes.sizeBytes,
-        dimensions: '512x512',
-        processingTimeMs: Date.now() - startedAt,
-        previewPath,
-      });
+        updateJobStageStatus(job.jobId, 'SENDING');
+        sessionManager.updateMediaSession(session.sessionId, { sessionState: 'SENDING' });
+        await updateProgressMsg(sock, chatJid, progressKey, formatProcessingText(cfg, 'sending', seed));
+        await sock.sendMessage(chatJid, { sticker: staticRes.webpBuffer }, { quoted: msg });
 
-      await updateProgressMsg(sock, chatJid, progressKey, 'Done.Stiker nya udh berhasil dibuat.');
-      sessionManager.updateMediaSession(session.sessionId, { sessionState: 'COMPLETED' });
-      return true;
-    }
+        const previewPath = saveStickerPreview(job.jobId, staticRes.webpBuffer);
+        completeStickerJob({
+          jobId: job.jobId,
+          status: 'SUCCESS',
+          outputType: 'static_sticker',
+          audioMode: 'none',
+          soundMode: 'none',
+          outputFileSize: staticRes.sizeBytes,
+          dimensions: '512x512',
+          processingTimeMs: Date.now() - startedAt,
+          previewPath,
+        });
 
-    if (mode === 'animated_sticker') {
-      await updateProgressMsg(sock, chatJid, progressKey, '🎞️ Mengonversi video menjadi animated sticker...');
-      const videoRes = await videoToAnimatedWebp(mediaBuffer, {
-        durationSeconds: cfg.maxStickerDuration,
+        await updateProgressMsg(sock, chatJid, progressKey, formatProcessingText(cfg, 'doneStatic', seed));
+        sessionManager.updateMediaSession(session.sessionId, { sessionState: 'COMPLETED' });
+        return true;
+      }
+
+      if (mode === 'animated_sticker') {
+        await updateProgressMsg(sock, chatJid, progressKey, formatProcessingText(cfg, 'webp', seed));
+        const videoRes = await videoToAnimatedWebp(mediaBuffer, {
+          durationSeconds: cfg.maxStickerDuration,
+          trimStartSeconds: session.trimStart,
+          trimEndSeconds: session.trimEnd,
+          cropMode: session.cropMode,
+          qualityPreset: session.qualityPreset,
+          packName: cfg.botName,
+          maxBytes: appConfig.soundStickerWebpMaxBytes,
+        });
+
+        updateJobStageStatus(job.jobId, 'SENDING');
+        sessionManager.updateMediaSession(session.sessionId, { sessionState: 'SENDING' });
+        await updateProgressMsg(sock, chatJid, progressKey, formatProcessingText(cfg, 'sending', seed));
+        await sock.sendMessage(chatJid, { sticker: videoRes.webpBuffer }, { quoted: msg });
+
+        const previewPath = saveStickerPreview(job.jobId, videoRes.webpBuffer);
+        completeStickerJob({
+          jobId: job.jobId,
+          status: 'SUCCESS',
+          outputType: 'animated_sticker',
+          audioMode: 'none',
+          soundMode: 'none',
+          outputFileSize: videoRes.sizeBytes,
+          dimensions: `${videoRes.width}x${videoRes.height}`,
+          durationSeconds: videoRes.durationSeconds,
+          processingTimeMs: Date.now() - startedAt,
+          previewPath,
+        });
+
+        await updateProgressMsg(sock, chatJid, progressKey, formatProcessingText(cfg, 'doneAnimated', seed));
+        sessionManager.updateMediaSession(session.sessionId, { sessionState: 'COMPLETED' });
+        return true;
+      }
+
+      // Native Sound Sticker Path (Original video audio, Replacement video audio, or Image + Audio)
+      const soundInputType =
+        mode === 'sound_sticker_image'
+          ? 'image_audio'
+          : mode === 'sound_sticker_replace'
+            ? 'video_audio'
+            : session.sourcePlatform === 'tiktok'
+              ? 'tiktok'
+              : 'video';
+
+      const ok = await processAndSendSoundSticker({
+        sock,
+        chatJid,
+        senderJid: session.userJid,
+        userId: session.userId,
+        job,
+        startedAt,
+        inputType: soundInputType,
+        mediaBuffer,
+        audioBuffer,
+        replaceAudio: mode === 'sound_sticker_replace' || session.replacementEnabled,
+        audioMode: session.audioSource,
+        quoted: msg,
+        botName: cfg.botName,
+        soundStickersEnabled: cfg.soundStickersEnabled,
+        allowFallback: cfg.soundStickerAllowFallback,
+        nativeOnly: cfg.soundStickerNativeOnly,
+        maxDurationSeconds: cfg.maxStickerDuration,
         trimStartSeconds: session.trimStart,
         trimEndSeconds: session.trimEnd,
         cropMode: session.cropMode,
         qualityPreset: session.qualityPreset,
-        packName: cfg.botName,
-        maxBytes: appConfig.soundStickerWebpMaxBytes,
+        suppressFailureChatNotice: true,
+        onStage: async (stage) => {
+          if (stage === 'ENCODING_WEBP') {
+            await updateProgressMsg(sock, chatJid, progressKey, formatProcessingText(cfg, 'webp', seed));
+          } else if (stage === 'ENCODING_AUDIO') {
+            await updateProgressMsg(
+              sock,
+              chatJid,
+              progressKey,
+              formatProcessingText(cfg, mode === 'sound_sticker_replace' ? 'audioReplace' : 'audio', seed)
+            );
+          } else if (stage === 'UPLOADING') {
+            sessionManager.updateMediaSession(session.sessionId, { sessionState: 'UPLOADING' });
+            await updateProgressMsg(sock, chatJid, progressKey, formatProcessingText(cfg, 'uploading', seed));
+          } else if (stage === 'SENDING') {
+            sessionManager.updateMediaSession(session.sessionId, { sessionState: 'SENDING' });
+            await updateProgressMsg(sock, chatJid, progressKey, formatProcessingText(cfg, 'sending', seed));
+          }
+        },
       });
 
-      updateJobStageStatus(job.jobId, 'SENDING');
-      sessionManager.updateMediaSession(session.sessionId, { sessionState: 'SENDING' });
-      await updateProgressMsg(sock, chatJid, progressKey, 'Otww kirim animated sticker...');
-      await sock.sendMessage(chatJid, { sticker: videoRes.webpBuffer }, { quoted: msg });
+      if (ok) {
+        await updateProgressMsg(sock, chatJid, progressKey, formatProcessingText(cfg, 'doneSound', seed));
+        sessionManager.updateMediaSession(session.sessionId, { sessionState: 'COMPLETED' });
+        return true;
+      }
 
-      const previewPath = saveStickerPreview(job.jobId, videoRes.webpBuffer);
-      completeStickerJob({
-        jobId: job.jobId,
-        status: 'SUCCESS',
-        outputType: 'animated_sticker',
-        audioMode: 'none',
-        soundMode: 'none',
-        outputFileSize: videoRes.sizeBytes,
-        dimensions: `${videoRes.width}x${videoRes.height}`,
-        durationSeconds: videoRes.durationSeconds,
-        processingTimeMs: Date.now() - startedAt,
-        previewPath,
-      });
-
-      await updateProgressMsg(sock, chatJid, progressKey, 'Animated sticker nya udh berhasil dibuat!');
-      sessionManager.updateMediaSession(session.sessionId, { sessionState: 'COMPLETED' });
-      return true;
-    }
-
-    // Native Sound Sticker Path (Original video audio, Replacement video audio, or Image + Audio)
-    const soundInputType =
-      mode === 'sound_sticker_image'
-        ? 'image_audio'
-        : mode === 'sound_sticker_replace'
-          ? 'video_audio'
-          : session.sourcePlatform === 'tiktok'
-            ? 'tiktok'
-            : 'video';
-
-    const ok = await processAndSendSoundSticker({
-      sock,
-      chatJid,
-      senderJid: session.userJid,
-      userId: session.userId,
-      job,
-      startedAt,
-      inputType: soundInputType,
-      mediaBuffer,
-      audioBuffer,
-      replaceAudio: mode === 'sound_sticker_replace' || session.replacementEnabled,
-      audioMode: session.audioSource,
-      quoted: msg,
-      botName: cfg.botName,
-      soundStickersEnabled: cfg.soundStickersEnabled,
-      allowFallback: cfg.soundStickerAllowFallback,
-      nativeOnly: cfg.soundStickerNativeOnly,
-      maxDurationSeconds: cfg.maxStickerDuration,
-      trimStartSeconds: session.trimStart,
-      trimEndSeconds: session.trimEnd,
-      cropMode: session.cropMode,
-      qualityPreset: session.qualityPreset,
-      suppressFailureChatNotice: true,
-      onStage: async (stage) => {
-        if (stage === 'ENCODING_WEBP') {
-          await updateProgressMsg(sock, chatJid, progressKey, '🎞️ Mengonversi media menjadi animated sticker...');
-        } else if (stage === 'ENCODING_AUDIO') {
-          await updateProgressMsg(
-            sock,
-            chatJid,
-            progressKey,
-            mode === 'sound_sticker_replace'
-              ? '🎵 Mengganti audio dengan suara baru (OGG/Opus)...'
-              : '🎵 Mengonversi audio menjadi OGG/Opus...'
-          );
-        } else if (stage === 'UPLOADING') {
-          sessionManager.updateMediaSession(session.sessionId, { sessionState: 'UPLOADING' });
-          await updateProgressMsg(sock, chatJid, progressKey, '🧩 Menyatukan komponen Sound Sticker & mengunggah...');
-        } else if (stage === 'SENDING') {
-          sessionManager.updateMediaSession(session.sessionId, { sessionState: 'SENDING' });
-          await updateProgressMsg(sock, chatJid, progressKey, 'Otww kirim Sound Sticker native...');
-        }
-      },
-    });
-
-    if (ok) {
-      await updateProgressMsg(sock, chatJid, progressKey, 'Sound Sticker nya udhberhasil dibuat!');
-      sessionManager.updateMediaSession(session.sessionId, { sessionState: 'COMPLETED' });
-      return true;
-    }
-
-    // Native send failed — preserve media copy for `ulangi` retry
-    const retryMedia = copyFileToRetryStore(session.mediaPath, `retry_m_${job.jobId}`);
-    const retryAudio = copyFileToRetryStore(session.audioPath, `retry_a_${job.jobId}`);
-    attachRetryMediaToJob(job.jobId, retryMedia, retryAudio);
-    sessionManager.updateMediaSession(session.sessionId, { sessionState: 'FAILED' });
-    await updateProgressMsg(
-      sock,
-      chatJid,
-      progressKey,
-      '❌ Maaf, pengiriman Sound Sticker native gagal. Media tidak dikirim sebagai stiker biasa. Ketik *ulangi* untuk mencoba lagi.'
-    );
-    return false;
+      // Native send failed — preserve media copy for `ulangi` retry
+      const retryMedia = copyFileToRetryStore(session.mediaPath, `retry_m_${job.jobId}`);
+      const retryAudio = copyFileToRetryStore(session.audioPath, `retry_a_${job.jobId}`);
+      attachRetryMediaToJob(job.jobId, retryMedia, retryAudio);
+      sessionManager.updateMediaSession(session.sessionId, { sessionState: 'FAILED' });
+      await updateProgressMsg(
+        sock,
+        chatJid,
+        progressKey,
+        formatSeriousErrorReply(
+          cfg,
+          'pengiriman Sound Sticker native gagal dan tidak dikirim sebagai stiker biasa.',
+          true
+        )
+      );
+      return false;
+    }, controller.signal);
   } catch (err) {
     const errMsg = sanitizeErrorMessage(err);
     const isCancelled = controller.signal.aborted;
@@ -1246,7 +1316,7 @@ export async function executeMediaSessionJob(params: {
       sock,
       chatJid,
       progressKey,
-      isCancelled ? '❎ Proses dibatalkan.' : `❌ Proses gagal: ${errMsg}\nKetik *ulangi* untuk mencoba kembali.`
+      isCancelled ? '❎ Proses dibatalkan.' : formatSeriousErrorReply(cfg, errMsg, true)
     );
     return false;
   } finally {

@@ -2,9 +2,10 @@ import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
 import { appConfig } from '../config';
 import { probeMediaCapabilities } from '../media/mediaProcessor';
 import {
-  addAdmin,
-  findAdminByJidOrPhone,
-  hasPermission,
+  addAdminWithSocketResolution,
+  checkAdminPermission,
+  findAdminByIdentity,
+  getAdminAccessDiagnostics,
   isValidPermission,
   listAdmins,
   normalizePhone,
@@ -39,6 +40,11 @@ import {
 import { ALL_PERMISSIONS, type Permission, type UserRecord } from '../../shared/types';
 import { whatsappManager } from './connectionManager';
 import { getSoundStickerCompatibility } from '../../services/soundSticker/soundSticker.service';
+import { formatCompactHealthSummary, getSystemHealthSnapshot } from '../services/healthService';
+import { getUpdateCenterData, runUpdateCheck } from '../../services/update/update.manager';
+import { listUpdateHistory } from '../../services/update/update.logger';
+import { formatStartInfoReply } from './conversation';
+import type { SenderIdentity } from './senderIdentity';
 import { parseBotCommand, parseCropArg, parseQualityArg, parseTrimRange } from './commandParser';
 
 async function reply(sock: WASocket, chatJid: string, text: string, quoted?: WAMessage): Promise<WAMessage | undefined> {
@@ -58,12 +64,15 @@ export async function handleBotCommand(params: {
   msg: WAMessage;
   chatJid: string;
   senderJid: string;
+  senderIdentity?: SenderIdentity;
   user: UserRecord;
   rawText: string;
   onRetryJob?: RetryJobRunner;
 }): Promise<boolean> {
-  const { sock, msg, chatJid, senderJid, user, rawText, onRetryJob } = params;
-  const isVerifiedAdmin = Boolean(findAdminByJidOrPhone(senderJid));
+  const { sock, msg, chatJid, senderJid, senderIdentity, user, rawText, onRetryJob } = params;
+  const identityArg: SenderIdentity | string = senderIdentity || senderJid;
+  const authResult = checkAdminPermission(identityArg);
+  const isVerifiedAdmin = authResult.allowed;
   const parsed = parseBotCommand(rawText, { allowUnprefixedAdmin: isVerifiedAdmin });
   if (!parsed) return false;
 
@@ -363,20 +372,21 @@ export async function handleBotCommand(params: {
       return true;
     }
 
+    case 'health': {
+      const snapshot = await getSystemHealthSnapshot();
+      await reply(sock, chatJid, formatCompactHealthSummary(snapshot, isVerifiedAdmin), msg);
+      return true;
+    }
+
     case 'startinfo': {
-      setAnnouncementOptIn(senderJid, true);
-      await reply(sock, chatJid, '✅ Penerimaan pengumuman bot telah diaktifkan kembali.', msg);
+      setAnnouncementOptIn(senderIdentity?.pnJid || senderJid, true);
+      await reply(sock, chatJid, formatStartInfoReply(cfg, true), msg);
       return true;
     }
 
     case 'stopinfo': {
-      setAnnouncementOptIn(senderJid, false);
-      await reply(
-        sock,
-        chatJid,
-        '🔕 Kamu tidak akan menerima pengumuman broadcast lagi. Ketik *startinfo* kapan saja untuk mengaktifkan kembali.',
-        msg
-      );
+      setAnnouncementOptIn(senderIdentity?.pnJid || senderJid, false);
+      await reply(sock, chatJid, formatStartInfoReply(cfg, false), msg);
       return true;
     }
 
@@ -472,8 +482,8 @@ export async function handleBotCommand(params: {
       break;
   }
 
-  // Admin Commands — strict JID & RBAC verification
-  const admin = findAdminByJidOrPhone(senderJid);
+  // Admin Commands — unified PN + LID + Owner verification
+  const admin = authResult.admin;
   if (!admin) {
     if (parsed.isAdminCommand && parsed.prefixUsed !== '') {
       recordAuditLog({
@@ -482,7 +492,7 @@ export async function handleBotCommand(params: {
         action: `UNAUTHORIZED_CMD_${cmd.toUpperCase()}`,
         target: argsText || '-',
         result: 'DENIED',
-        details: 'Non-admin attempted admin command',
+        details: `Non-admin attempted admin command (${senderIdentity?.resolutionSource || 'raw'})`,
       });
       await reply(sock, chatJid, '⛔ Perintah ini hanya tersedia untuk Administrator.', msg);
       return true;
@@ -490,8 +500,10 @@ export async function handleBotCommand(params: {
     return false;
   }
 
+  const hasPerm = (perm: Permission): boolean => checkAdminPermission(identityArg, perm).allowed;
+
   const checkPerm = async (perm: Permission, actionName: string): Promise<boolean> => {
-    if (hasPermission(senderJid, perm)) return true;
+    if (hasPerm(perm)) return true;
     recordAuditLog({
       actorJid: senderJid,
       actorPhone: user.phone,
@@ -504,36 +516,55 @@ export async function handleBotCommand(params: {
     return false;
   };
 
+  const requireOwner = async (actionName: string): Promise<boolean> => {
+    if (admin.role === 'OWNER') return true;
+    recordAuditLog({
+      actorJid: senderJid,
+      actorPhone: user.phone,
+      action: actionName,
+      target: argsText || '-',
+      result: 'DENIED',
+      details: 'Owner-only command attempted by non-owner admin',
+    });
+    await reply(sock, chatJid, '⛔ Perintah ini hanya tersedia untuk *OWNER*.', msg);
+    return false;
+  };
+
   switch (cmd) {
     case 'admin': {
       const sections: string[] = [`*ADMIN MENU (${admin.role})*`];
-      if (hasPermission(senderJid, 'MANAGE_ADMINS')) {
+      if (hasPerm('MANAGE_ADMINS')) {
         sections.push(
           `*ADMIN MANAGEMENT*\n• !adminlist\n• !addadmin [nomor]\n• !removeadmin [nomor]\n• !admininfo [nomor]\n• !permissions [nomor]\n• !setpermission [nomor] [perm1,perm2]`
         );
       }
-      if (hasPermission(senderJid, 'VIEW_USERS')) {
+      if (hasPerm('VIEW_USERS')) {
         sections.push(
           `*USER MANAGEMENT*\n• !users [halaman]\n• !user [nomor]\n• !searchuser [kata]\n• !activeusers\n• !newusers`
         );
       }
-      if (hasPermission(senderJid, 'VIEW_STATISTICS')) {
+      if (hasPerm('VIEW_STATISTICS')) {
         sections.push(`*STATISTICS*\n• !stats\n• !topuser`);
       }
-      if (hasPermission(senderJid, 'SEND_BROADCAST')) {
+      if (hasPerm('SEND_BROADCAST')) {
         sections.push(`*ANNOUNCEMENT*\n• !broadcast [pesan]\n• !broadcaststats\n• !broadcastpreview\n• !broadcastcancel\n• !broadcasthelp`);
       }
-      if (hasPermission(senderJid, 'VIEW_BUG_REPORTS')) {
+      if (hasPerm('VIEW_BUG_REPORTS')) {
         sections.push(
           `*BUG MANAGEMENT*\n• !buglist\n• !bugdetail [bugID]\n• !bugstats` +
-            (hasPermission(senderJid, 'MANAGE_BUG_REPORTS')
+            (hasPerm('MANAGE_BUG_REPORTS')
               ? `\n• !bugreview [bugID]\n• !bugresolve [bugID]\n• !bugnote [bugID] [catatan]`
               : '')
         );
       }
-      if (hasPermission(senderJid, 'MANAGE_BOT_CONFIG') || hasPermission(senderJid, 'MANAGE_WELCOME')) {
+      if (hasPerm('MANAGE_BOT_CONFIG') || hasPerm('MANAGE_WELCOME')) {
         sections.push(
           `*BOT CONFIGURATION*\n• !config\n• !setname [nama]\n• !setwelcome [pesan]\n• !setdescription [desc]\n• !setfooter [teks]\n• !setlanguage [id/en]\n• !resetwelcome`
+        );
+      }
+      if (admin.role === 'OWNER') {
+        sections.push(
+          `*SYSTEM & COMPATIBILITY (OWNER)*\n• !health\n• !admincheck\n• !updatecheck\n• !updatehistory\n• !updatehealth`
         );
       }
       await reply(sock, chatJid, sections.join('\n\n'), msg);
@@ -544,7 +575,8 @@ export async function handleBotCommand(params: {
       if (!(await checkPerm('MANAGE_ADMINS', 'CMD_ADMIN_LIST'))) return true;
       const admins = listAdmins();
       const lines = admins.map(
-        (a, i) => `${i + 1}. *${a.role}* · ${a.phone}${a.pushName ? ` (${a.pushName})` : ''} · ${a.isActive ? 'Aktif' : 'Nonaktif'}`
+        (a, i) =>
+          `${i + 1}. *${a.role}* · ${a.phone}${a.pushName ? ` (${a.pushName})` : ''} · ${a.isActive ? 'Aktif' : 'Nonaktif'}${a.lidJid ? ' · [LID linked]' : ''}`
       );
       await reply(sock, chatJid, `*Daftar Administrator (${admins.length})*\n\n${lines.join('\n')}`, msg);
       return true;
@@ -556,16 +588,17 @@ export async function handleBotCommand(params: {
         await reply(sock, chatJid, 'Format: *!addadmin [nomor]* (contoh: !addadmin 6281234567890)', msg);
         return true;
       }
-      const res = addAdmin({
+      const res = await addAdminWithSocketResolution({
         phoneOrJid: argsText,
         actorJid: senderJid,
         actorPhone: user.phone,
+        sock,
       });
       await reply(
         sock,
         chatJid,
         res.ok
-          ? `✅ Administrator *${res.admin?.phone}* berhasil ditambahkan dengan izin standar.`
+          ? `✅ Administrator *${res.admin?.phone}* berhasil ditambahkan (${res.admin?.lidJid ? 'PN + LID tersinkron' : 'PN terdaftar'}).`
           : `❌ ${res.error}`,
         msg
       );
@@ -597,7 +630,7 @@ export async function handleBotCommand(params: {
 
     case 'admininfo': {
       if (!(await checkPerm('MANAGE_ADMINS', 'CMD_ADMIN_INFO'))) return true;
-      const target = findAdminByJidOrPhone(argsText);
+      const target = findAdminByIdentity(argsText);
       if (!target) {
         await reply(sock, chatJid, 'Administrator tidak ditemukan.', msg);
         return true;
@@ -605,7 +638,7 @@ export async function handleBotCommand(params: {
       await reply(
         sock,
         chatJid,
-        `*Detail Admin*\n• Role: ${target.role}\n• Nomor: ${target.phone}\n• JID: ${target.jid}\n• Ditambahkan oleh: ${target.createdBy}\n• Tanggal: ${new Date(target.createdAt).toLocaleString('id-ID')}\n• Izin (${target.permissions.length}): ${target.permissions.join(', ')}`,
+        `*Detail Admin*\n• Role: ${target.role}\n• Nomor: ${target.phone}\n• JID: ${target.jid}\n• PN JID: ${target.pnJid || '-'}\n• LID JID: ${target.lidJid || '-'}\n• Ditambahkan oleh: ${target.createdBy}\n• Tanggal: ${new Date(target.createdAt).toLocaleString('id-ID')}\n• Izin (${target.permissions.length}): ${target.permissions.join(', ')}`,
         msg
       );
       return true;
@@ -613,7 +646,7 @@ export async function handleBotCommand(params: {
 
     case 'permissions': {
       if (!(await checkPerm('MANAGE_ADMINS', 'CMD_PERMISSIONS'))) return true;
-      const target = findAdminByJidOrPhone(argsText);
+      const target = findAdminByIdentity(argsText);
       if (!target) {
         await reply(sock, chatJid, `Izin tersedia:\n${ALL_PERMISSIONS.join('\n')}`, msg);
         return true;
@@ -661,7 +694,7 @@ export async function handleBotCommand(params: {
     }
 
     case 'config': {
-      if (!hasPermission(senderJid, 'MANAGE_BOT_CONFIG') && !hasPermission(senderJid, 'MANAGE_WELCOME')) {
+      if (!hasPerm('MANAGE_BOT_CONFIG') && !hasPerm('MANAGE_WELCOME')) {
         await checkPerm('MANAGE_BOT_CONFIG', 'CMD_CONFIG');
         return true;
       }
@@ -1062,6 +1095,70 @@ export async function handleBotCommand(params: {
         `*Statistik Bug Report*\n• Total: ${bs.TOTAL}\n• NEW: ${bs.NEW}\n• REVIEWING: ${bs.REVIEWING}\n• IN_PROGRESS: ${bs.IN_PROGRESS}\n• RESOLVED: ${bs.RESOLVED}\n• REJECTED: ${bs.REJECTED}`,
         msg
       );
+      return true;
+    }
+
+    case 'admincheck': {
+      if (!(await requireOwner('CMD_ADMIN_CHECK'))) return true;
+      const diag = getAdminAccessDiagnostics();
+      const si = senderIdentity;
+      const text =
+        `*ADMIN ACCESS DIAGNOSTICS (OWNER)*\n` +
+        `• Chat Type: ${si?.chatType || 'unknown'}\n` +
+        `• Raw Sender JID: ${si?.rawSenderJid || senderJid}\n` +
+        `• Normalized JID: ${si?.normalizedRawJid || senderJid}\n` +
+        `• Resolved PN JID: ${si?.pnJid || '-'}\n` +
+        `• Resolved LID JID: ${si?.lidJid || '-'}\n` +
+        `• Extracted Phone: ${si?.phone || user.phone || '-'}\n` +
+        `• Resolution Source: ${si?.resolutionSource || 'direct'}\n` +
+        `• Matched Admin: ${admin.role} (${admin.phone}, ${admin.permissions.length} perms)\n` +
+        `• Registry: ${diag.activeAdmins} aktif (${diag.lidMappedAdmins} punya LID, ${diag.knownPnLidMappingsCount} mapping cache)`;
+      await reply(sock, chatJid, text, msg);
+      return true;
+    }
+
+    case 'updatecheck': {
+      if (!(await requireOwner('CMD_UPDATE_CHECK'))) return true;
+      const res = await runUpdateCheck({ actor: user.phone });
+      const text =
+        `*BAILEYS UPDATE CHECK*\n` +
+        `• Versi App: v${appConfig.appVersion}\n` +
+        `• Baileys Saat Ini: ${res.check.currentVersion}\n` +
+        `• Baileys Terbaru: ${res.check.latestVersion || 'Gagal ambil'} (${res.check.updateTier})\n` +
+        `• Keputusan Kebijakan: ${res.policy.decision}\n` +
+        `• Catatan: ${res.policy.reason}\n` +
+        `• Quality Gate: ${res.qualityGate.passed ? 'LULUS' : `GAGAL (${res.qualityGate.details.join('; ')})`}\n` +
+        `• WA Web Compat: ${res.state.waWebVersion || '-'} (${res.state.waWebSource || '-'})`;
+      await reply(sock, chatJid, text, msg);
+      return true;
+    }
+
+    case 'updatehistory': {
+      if (!(await requireOwner('CMD_UPDATE_HISTORY'))) return true;
+      const history = listUpdateHistory(6);
+      if (history.length === 0) {
+        await reply(sock, chatJid, 'Belum ada riwayat pengecekan/pembaruan Baileys.', msg);
+        return true;
+      }
+      const lines = history.map(
+        (h, i) =>
+          `${i + 1}. *${h.previousBaileysVersion} → ${h.targetBaileysVersion}* [${h.updateType}]\n   Test: ${h.testStatus} · Status: ${h.deploymentStatus}\n   ${h.finalResult.slice(0, 80)}`
+      );
+      await reply(sock, chatJid, `*RIWAYAT UPDATE BAILEYS*\n\n${lines.join('\n\n')}`, msg);
+      return true;
+    }
+
+    case 'updatehealth': {
+      if (!(await requireOwner('CMD_UPDATE_HEALTH'))) return true;
+      const [center, health] = await Promise.all([getUpdateCenterData(), getSystemHealthSnapshot()]);
+      const text =
+        `*UPDATE & SYSTEM HEALTH*\n` +
+        `• App: v${center.state.currentAppVersion} · Baileys: ${center.state.currentBaileysVersion}\n` +
+        `• Status Update: ${center.state.updateStatus} (Latest: ${center.state.latestBaileysVersion || '-'})\n` +
+        `• WA Web Compat: ${center.state.compatibilityStatus} (${center.state.waWebVersion || '-'})\n` +
+        `• Policy: ${center.state.policySummary}\n\n` +
+        formatCompactHealthSummary(health, true);
+      await reply(sock, chatJid, text, msg);
       return true;
     }
 

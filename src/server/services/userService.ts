@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { getDb } from '../db/database';
+import { isLidJid, isPnJid, lookupMappingInDb, persistPnLidMapping } from '../bot/senderIdentity';
 import { normalizeJid, normalizePhone } from './adminService';
 import type {
   AudioSourceMode,
@@ -75,17 +76,40 @@ function mapJobRow(r: Record<string, unknown>): StickerJobRecord {
 
 export function upsertUserInteraction(params: {
   jid: string;
+  pnJid?: string | null;
+  lidJid?: string | null;
+  phone?: string | null;
   pushName?: string | null;
   incrementUsage?: boolean;
 }): { user: UserRecord; isNew: boolean } {
   const db = getDb();
-  const normJid = normalizeJid(params.jid);
-  const phone = normalizePhone(params.jid);
+  const normRaw = normalizeJid(params.jid);
+  const dbMapped = normRaw ? lookupMappingInDb(normRaw) : { pnJid: null, lidJid: null };
+  const pnJid = params.pnJid ? normalizeJid(params.pnJid) : isPnJid(normRaw) ? normRaw : dbMapped.pnJid;
+  const lidJid = params.lidJid ? normalizeJid(params.lidJid) : isLidJid(normRaw) ? normRaw : dbMapped.lidJid;
+
+  if (pnJid && lidJid) {
+    persistPnLidMapping(pnJid, lidJid);
+  }
+
+  const canonicalJid = pnJid || normRaw || lidJid;
+  const resolvedPhone =
+    params.phone ||
+    (pnJid ? normalizePhone(pnJid) : '') ||
+    (!isLidJid(normRaw) ? normalizePhone(normRaw) : '');
   const now = new Date().toISOString();
 
-  const existing = db.prepare('SELECT * FROM users WHERE jid = ? OR phone = ? LIMIT 1').get(normJid, phone) as
-    | Record<string, unknown>
-    | undefined;
+  const candidateJids = Array.from(new Set([canonicalJid, normRaw, pnJid, lidJid].filter(Boolean) as string[]));
+  let existing: Record<string, unknown> | undefined;
+  for (const cand of candidateJids) {
+    existing = db.prepare('SELECT * FROM users WHERE jid = ? LIMIT 1').get(cand) as Record<string, unknown> | undefined;
+    if (existing) break;
+  }
+  if (!existing && resolvedPhone) {
+    existing = db.prepare('SELECT * FROM users WHERE phone = ? LIMIT 1').get(resolvedPhone) as
+      | Record<string, unknown>
+      | undefined;
+  }
 
   if (!existing) {
     const id = `USR-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
@@ -94,7 +118,15 @@ export function upsertUserInteraction(params: {
         id, jid, phone, push_name, first_seen, last_seen,
         total_usage, announcement_opt_in, welcome_sent, status
       ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, 'ACTIVE')
-    `).run(id, normJid, phone, params.pushName?.trim() || null, now, now, params.incrementUsage ? 1 : 0);
+    `).run(
+      id,
+      canonicalJid,
+      resolvedPhone || '',
+      params.pushName?.trim() || null,
+      now,
+      now,
+      params.incrementUsage ? 1 : 0
+    );
 
     db.prepare(`
       INSERT OR IGNORE INTO sticker_user_settings (user_id, preferred_quality, preferred_crop, announcement_opt_in, updated_at)
@@ -105,13 +137,25 @@ export function upsertUserInteraction(params: {
     return { user: mapUserRow(created), isNew: true };
   }
 
+  // Upgrade stored JID/phone cleanly if previously LID-only and now PN is resolved (and unused)
+  let nextJid = String(existing.jid);
+  if (pnJid && nextJid !== pnJid) {
+    const conflict = db.prepare('SELECT id FROM users WHERE jid = ? AND id != ? LIMIT 1').get(pnJid, String(existing.id));
+    if (!conflict) {
+      nextJid = pnJid;
+    }
+  }
+  const nextPhone = String(existing.phone || '') || resolvedPhone || '';
+
   db.prepare(`
     UPDATE users SET
+      jid = ?,
+      phone = ?,
       last_seen = ?,
       push_name = COALESCE(NULLIF(?, ''), push_name),
       total_usage = total_usage + ?
     WHERE id = ?
-  `).run(now, params.pushName?.trim() || '', params.incrementUsage ? 1 : 0, String(existing.id));
+  `).run(nextJid, nextPhone, now, params.pushName?.trim() || '', params.incrementUsage ? 1 : 0, String(existing.id));
 
   const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(String(existing.id)) as Record<string, unknown>;
   return { user: mapUserRow(updated), isNew: false };
@@ -125,10 +169,18 @@ export function markWelcomeSent(userId: string): void {
 export function setAnnouncementOptIn(jidOrPhone: string, optIn: boolean): boolean {
   const db = getDb();
   const normJid = normalizeJid(jidOrPhone);
-  const phone = normalizePhone(jidOrPhone);
-  const user = db.prepare('SELECT id FROM users WHERE jid = ? OR phone = ? LIMIT 1').get(normJid, phone) as
-    | { id: string }
-    | undefined;
+  const mapped = normJid ? lookupMappingInDb(normJid) : { pnJid: null, lidJid: null };
+  const phone = isLidJid(jidOrPhone) ? (mapped.pnJid ? normalizePhone(mapped.pnJid) : '') : normalizePhone(jidOrPhone);
+  const candidates = Array.from(new Set([normJid, mapped.pnJid, mapped.lidJid].filter(Boolean) as string[]));
+
+  let user: { id: string } | undefined;
+  for (const cand of candidates) {
+    user = db.prepare('SELECT id FROM users WHERE jid = ? LIMIT 1').get(cand) as { id: string } | undefined;
+    if (user) break;
+  }
+  if (!user && phone) {
+    user = db.prepare('SELECT id FROM users WHERE phone = ? LIMIT 1').get(phone) as { id: string } | undefined;
+  }
   if (!user) return false;
   const now = new Date().toISOString();
   db.prepare('UPDATE users SET announcement_opt_in = ? WHERE id = ?').run(optIn ? 1 : 0, user.id);
@@ -300,6 +352,7 @@ export function createStickerJob(params: {
   qualityPreset?: QualityPreset | null;
   retryMediaPath?: string | null;
   retryAudioPath?: string | null;
+  mediaHash?: string | null;
 }): StickerJobRecord {
   const db = getDb();
   const jobId = `JOB-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
@@ -313,8 +366,8 @@ export function createStickerJob(params: {
       INSERT INTO sticker_jobs (
         job_id, session_id, user_id, input_type, source_type, source_platform, output_type,
         audio_mode, sound_enabled, sound_mode, input_file_size, status,
-        retry_media_path, retry_audio_path, trim_range, crop_mode, quality_preset, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?, ?, ?, ?, ?, ?)
+        retry_media_path, retry_audio_path, trim_range, crop_mode, quality_preset, media_hash, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       jobId,
       params.sessionId ?? null,
@@ -332,6 +385,7 @@ export function createStickerJob(params: {
       params.trimRange ?? null,
       params.cropMode ?? null,
       params.qualityPreset ?? null,
+      params.mediaHash ?? null,
       now
     );
 
@@ -708,4 +762,76 @@ export function exportUsersCsv(): string {
     );
   }
   return lines.join('\n');
+}
+
+export function findRecentDuplicateMediaJobOrSession(params: {
+  userId: string;
+  mediaHash: string;
+  windowMs?: number;
+}): { jobId?: string; sessionId?: string; createdAt: string } | null {
+  if (!params.mediaHash) return null;
+  const db = getDb();
+  const cutoffIso = new Date(Date.now() - (params.windowMs ?? 20_000)).toISOString();
+
+  const activeSession = db
+    .prepare(`
+      SELECT session_id, created_at FROM media_sessions
+      WHERE user_id = ? AND media_hash = ? AND created_at >= ?
+        AND session_state IN ('MEDIA_RECEIVED', 'AWAITING_MEDIA_CHOICE', 'QUEUED', 'PROCESSING', 'UPLOADING', 'SENDING')
+      ORDER BY created_at DESC LIMIT 1
+    `)
+    .get(params.userId, params.mediaHash, cutoffIso) as { session_id: string; created_at: string } | undefined;
+
+  if (activeSession) {
+    return { sessionId: activeSession.session_id, createdAt: activeSession.created_at };
+  }
+
+  const activeOrRecentJob = db
+    .prepare(`
+      SELECT job_id, created_at FROM sticker_jobs
+      WHERE user_id = ? AND media_hash = ? AND created_at >= ?
+        AND status IN ('QUEUED', 'PROCESSING', 'UPLOADING', 'SENDING')
+      ORDER BY created_at DESC LIMIT 1
+    `)
+    .get(params.userId, params.mediaHash, cutoffIso) as { job_id: string; created_at: string } | undefined;
+
+  if (activeOrRecentJob) {
+    return { jobId: activeOrRecentJob.job_id, createdAt: activeOrRecentJob.created_at };
+  }
+
+  return null;
+}
+
+export function getProcessingHealthMetrics(): {
+  averageDurationMs: number;
+  failedJobs24h: number;
+  stuckJobsCount: number;
+  lastSuccessAt: string | null;
+} {
+  const db = getDb();
+  const dayAgoIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const stuckCutoffIso = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+
+  const avgRow = db
+    .prepare("SELECT AVG(processing_time_ms) as avgMs FROM sticker_jobs WHERE status = 'SUCCESS' AND processing_time_ms IS NOT NULL")
+    .get() as { avgMs: number | null };
+
+  const failedRow = db
+    .prepare("SELECT COUNT(*) as cnt FROM sticker_jobs WHERE status = 'FAILED' AND created_at >= ?")
+    .get(dayAgoIso) as { cnt: number };
+
+  const stuckRow = db
+    .prepare("SELECT COUNT(*) as cnt FROM sticker_jobs WHERE status IN ('QUEUED', 'PROCESSING', 'UPLOADING', 'SENDING') AND created_at <= ?")
+    .get(stuckCutoffIso) as { cnt: number };
+
+  const lastOkRow = db
+    .prepare("SELECT completed_at FROM sticker_jobs WHERE status = 'SUCCESS' ORDER BY completed_at DESC LIMIT 1")
+    .get() as { completed_at: string | null } | undefined;
+
+  return {
+    averageDurationMs: Math.round(avgRow?.avgMs || 0),
+    failedJobs24h: failedRow?.cnt || 0,
+    stuckJobsCount: stuckRow?.cnt || 0,
+    lastSuccessAt: lastOkRow?.completed_at || null,
+  };
 }

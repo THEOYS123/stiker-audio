@@ -72,6 +72,7 @@ const { generateWAMessageFromContent, getContentType, normalizeMessageContent } 
 const {
   classifyDisconnectAction,
   createBaileysLogger,
+  isAppStateMissingKeyLog,
   isStreamRestart515Log,
 } = await import('../src/server/bot/connectionManager');
 
@@ -614,4 +615,49 @@ test('Baileys 515 stream restart handling downgrades expected 515 log noise and 
   assert.equal((events[2].obj as Record<string, unknown>).trace, undefined);
   assert.equal(events[3].level, 'error');
   assert.equal(events[3].msg, 'real socket failure');
+});
+
+test('Baileys app-state missing-key logs strip noisy Error stacks while keeping clean sync status', () => {
+  const sampleLog = {
+    name: 'critical_block',
+    attempt: 2,
+    version: 0,
+    statusCode: 500,
+    errorType: 'Error',
+    error: 'Error: failed to find key "AAAAAHD0" to decode mutation\n    at getKey',
+  };
+  assert.equal(isAppStateMissingKeyLog(sampleLog, 'critical_block blocked on missing key from v0, parking after 2 attempts'), true);
+  assert.equal(isAppStateMissingKeyLog({ err: 'other error' }, 'something else'), false);
+
+  const events: Array<{ level: string; obj: Record<string, unknown>; msg?: string }> = [];
+  const fakeBase = {
+    level: 'info',
+    child() {
+      return fakeBase;
+    },
+    trace() {},
+    debug() {},
+    info(o: Record<string, unknown>, msg?: string) {
+      events.push({ level: 'info', obj: o, msg });
+    },
+    warn(o: Record<string, unknown>, msg?: string) {
+      events.push({ level: 'warn', obj: o, msg });
+    },
+    error(o: Record<string, unknown>, msg?: string) {
+      events.push({ level: 'error', obj: o, msg });
+    },
+  };
+
+  const adapted = createBaileysLogger(fakeBase);
+  adapted.info({ ...sampleLog, attempt: 1 }, 'regular blocked on missing key from v0, retrying with snapshot');
+  adapted.warn(sampleLog, 'critical_block blocked on missing key from v0, parking after 2 attempts');
+
+  assert.equal(events.length, 2);
+  assert.equal(events[0].level, 'info');
+  assert.equal(events[0].obj.error, undefined);
+  assert.equal(events[0].obj.statusCode, undefined);
+  assert.equal(events[0].obj.collection, 'critical_block');
+  assert.equal(events[1].level, 'info');
+  assert.equal(events[1].obj.parked, true);
+  assert.equal(events[1].obj.error, undefined);
 });

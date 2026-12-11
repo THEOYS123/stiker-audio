@@ -33,6 +33,7 @@ const USER_COMMANDS = new Set([
   'quality',
   'startinfo',
   'stopinfo',
+  'health',
 ]);
 
 const ADMIN_COMMANDS = new Set([
@@ -41,6 +42,7 @@ const ADMIN_COMMANDS = new Set([
   'addadmin',
   'removeadmin',
   'admininfo',
+  'admincheck',
   'permissions',
   'setpermission',
   'config',
@@ -68,6 +70,9 @@ const ADMIN_COMMANDS = new Set([
   'bugresolve',
   'bugnote',
   'bugstats',
+  'updatecheck',
+  'updatehistory',
+  'updatehealth',
 ]);
 
 /**

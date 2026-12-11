@@ -1,0 +1,84 @@
+name: Baileys Compatibility & Update Check
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      allow_minor_pr:
+        description: 'Create PR for MINOR Baileys updates'
+        required: false
+        default: 'true'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  check-baileys-update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Check current vs latest @whiskeysockets/baileys
+        id: check
+        run: |
+          CURRENT=$(node -p "require('./package.json').dependencies['@whiskeysockets/baileys'].replace(/^[^0-9]*/, '')")
+          LATEST=$(npm view @whiskeysockets/baileys version)
+          echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
+          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+
+          TIER=$(node -e '
+            const cur = process.argv[1].split(".").map(Number);
+            const lat = process.argv[2].split(".").map(Number);
+            if (cur[0] !== lat[0]) console.log(lat[0] > cur[0] ? "MAJOR" : "NONE");
+            else if (cur[1] !== lat[1]) console.log(lat[1] > cur[1] ? "MINOR" : "NONE");
+            else if (cur[2] !== lat[2]) console.log(lat[2] > cur[2] ? "PATCH" : "NONE");
+            else console.log("NONE");
+          ' "$CURRENT" "$LATEST")
+          echo "tier=$TIER" >> "$GITHUB_OUTPUT"
+          echo "Baileys current=$CURRENT latest=$LATEST tier=$TIER"
+
+      - name: Skip MAJOR update without manual Owner approval
+        if: steps.check.outputs.tier == 'MAJOR'
+        run: |
+          echo "::warning::Major @whiskeysockets/baileys update (${{ steps.check.outputs.latest }}) requires manual review & Owner approval due to potential WhatsApp protocol/Field 134 breaking changes."
+
+      - name: Prepare candidate update and verify tests
+        if: steps.check.outputs.tier == 'PATCH' || (steps.check.outputs.tier == 'MINOR' && github.event.inputs.allow_minor_pr != 'false')
+        id: verify
+        run: |
+          npm install --no-audit --no-fund "@whiskeysockets/baileys@${{ steps.check.outputs.latest }}"
+          npm run lint
+          npm run build
+          npm test
+
+      - name: Open Pull Request for verified Baileys update
+        if: success() && (steps.check.outputs.tier == 'PATCH' || steps.check.outputs.tier == 'MINOR')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BRANCH="chore/baileys-${{ steps.check.outputs.latest }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add package.json package-lock.json
+          git commit -m "chore(baileys): update @whiskeysockets/baileys to ${{ steps.check.outputs.latest }} (${{ steps.check.outputs.tier }})"
+          git push -u origin "$BRANCH" --force
+          gh pr create \
+            --title "chore(baileys): update to v${{ steps.check.outputs.latest }} (${{ steps.check.outputs.tier }})" \
+            --body "Automated compatibility verification passed (\`npm run lint\`, \`npm run build\`, \`npm test\` including Native Sound Sticker Field 134 checks). Review and merge safely without touching \`data/auth\` or SQLite volume." \
+            --base main \
+            --head "$BRANCH" || true
+
+      - name: Optional Railway deploy hook for verified PATCH update
+        if: success() && steps.check.outputs.tier == 'PATCH' && secrets.RAILWAY_DEPLOY_HOOK != ''
+        run: |
+          curl -fsS -X POST "${{ secrets.RAILWAY_DEPLOY_HOOK }}"

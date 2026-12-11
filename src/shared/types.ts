@@ -19,6 +19,10 @@ export type AdminRole = 'OWNER' | 'ADMIN';
 export interface AdminRecord {
   id: string;
   jid: string;
+  pnJid?: string | null;
+  lidJid?: string | null;
+  aliasIdentity?: string | null;
+  lastResolvedAt?: string | null;
   phone: string;
   pushName: string | null;
   role: AdminRole;
@@ -230,6 +234,13 @@ export interface BugReportRecord {
   updatedAt: string;
 }
 
+export type BotPersonality = 'casual_id' | 'friendly' | 'formal';
+export type BotReplyStyle = 'natural' | 'concise' | 'structured';
+export type BotEmojiLevel = 'none' | 'low' | 'medium';
+export type BotResponseLength = 'short' | 'medium' | 'detailed';
+export type BaileysUpdateChannel = 'stable' | 'beta';
+export type BaileysAutoUpdateMode = 'patch' | 'minor' | 'manual';
+
 export interface BotConfig {
   botName: string;
   welcomeTitle: string;
@@ -239,6 +250,10 @@ export interface BotConfig {
   infoText: string;
   language: 'id' | 'en';
   communicationStyle: 'friendly' | 'formal';
+  personality: BotPersonality;
+  replyStyle: BotReplyStyle;
+  emojiLevel: BotEmojiLevel;
+  responseLength: BotResponseLength;
   soundStickersEnabled: boolean;
   soundStickerNativeOnly: boolean;
   soundStickerAllowFallback: boolean;
@@ -257,6 +272,13 @@ export interface BotConfig {
   defaultQualityPreset: QualityPreset;
   maintenanceMode: boolean;
   retentionDays: number;
+  baileysAutoUpdateEnabled: boolean;
+  baileysUpdateChannel: BaileysUpdateChannel;
+  baileysAutoUpdateMode: BaileysAutoUpdateMode;
+  baileysAutoDeploy: boolean;
+  baileysUpdateCheckIntervalHours: number;
+  baileysStagingRequired: boolean;
+  baileysAutoRollback: boolean;
   updatedAt: string;
 }
 
@@ -309,6 +331,140 @@ export interface WhatsAppRuntimeStatus {
   lastDisconnectReason: string | null;
   reconnectAttempts: number;
   hasRegisteredAuth: boolean;
+  waWebVersion?: string | null;
+  waWebSource?: string | null;
+  compatibilityStatus?: string | null;
+  lastConnectionUpdateAt?: string | null;
+  lastIncomingMessageAt?: string | null;
+  lastHandledMessageAt?: string | null;
+  lastSuccessConnectAt?: string | null;
+  lastFailedConnectAt?: string | null;
+}
+
+export type UpdateSemverTier = 'NONE' | 'PATCH' | 'MINOR' | 'MAJOR';
+
+export interface UpdateHistoryRecord {
+  id: string;
+  previousBaileysVersion: string;
+  targetBaileysVersion: string;
+  previousAppVersion: string;
+  targetAppVersion: string;
+  updateType: UpdateSemverTier;
+  changelog: string | null;
+  testStatus: 'PASSED' | 'FAILED' | 'SKIPPED' | 'PENDING';
+  deploymentStatus: 'APPLIED' | 'PR_REQUIRED' | 'OWNER_APPROVAL_REQUIRED' | 'STAGED' | 'ROLLED_BACK' | 'CHECK_ONLY' | 'FAILED';
+  finalResult: string;
+  rollbackFromVersion: string | null;
+  rollbackReason: string | null;
+  createdAt: string;
+}
+
+export interface SystemUpdateState {
+  currentAppVersion: string;
+  currentBaileysVersion: string;
+  lockfileBaileysVersion: string | null;
+  latestBaileysVersion: string | null;
+  updateAvailable: boolean;
+  updateTier: UpdateSemverTier;
+  updateStatus: string;
+  lastUpdateCheck: string | null;
+  lastSuccessfulDeploy: string | null;
+  lastFailureReason: string | null;
+  waWebVersion: string | null;
+  waWebSource: string | null;
+  waWebFetchedAt: string | null;
+  lastKnownWorkingWaVersion: string | null;
+  lastKnownWorkingWaAt: string | null;
+  compatibilityStatus: 'COMPATIBLE' | 'FALLBACK_ACTIVE' | 'MISMATCH_DETECTED' | 'UPGRADE_RECOMMENDED' | 'UNKNOWN';
+  compatibilityNote: string | null;
+  policySummary: string;
+}
+
+export interface AdminAccessDiagnostics {
+  ownerConfigured: boolean;
+  ownerPhone: string | null;
+  ownerPnJid: string | null;
+  ownerLidJid: string | null;
+  totalAdmins: number;
+  activeAdmins: number;
+  lidMappedAdmins: number;
+  knownPnLidMappingsCount: number;
+  permissionsSummary: Array<{
+    id: string;
+    role: AdminRole;
+    phone: string;
+    hasPnJid: boolean;
+    hasLidJid: boolean;
+    permissionCount: number;
+    lastResolvedAt: string | null;
+  }>;
+  lastAuthFailure: {
+    actorJid: string;
+    action: string;
+    details: string | null;
+    createdAt: string;
+  } | null;
+}
+
+export type HealthStatusLevel = 'HEALTHY' | 'DEGRADED' | 'CRITICAL';
+
+export interface HealthAlertRecord {
+  id: number;
+  component: 'whatsapp' | 'processing' | 'media_engine' | 'database' | 'compatibility';
+  severity: 'WARNING' | 'CRITICAL';
+  message: string;
+  resolved: boolean;
+  notifiedOwner: boolean;
+  createdAt: string;
+}
+
+export interface SystemHealthSnapshot {
+  overall: HealthStatusLevel;
+  checkedAt: string;
+  uptimeSeconds: number;
+  whatsapp: {
+    status: HealthStatusLevel;
+    connectionState: ConnectionState;
+    reconnectAttempts: number;
+    lastConnectionUpdateAt: string | null;
+    lastIncomingMessageAt: string | null;
+    lastHandledMessageAt: string | null;
+    lastDisconnectReason: string | null;
+    waWebVersion: string | null;
+    compatibilityStatus: string | null;
+  };
+  processing: {
+    status: HealthStatusLevel;
+    activeWorkers: number;
+    maxWorkers: number;
+    queuedJobs: number;
+    maxQueueSize: number;
+    averageDurationMs: number;
+    failedJobs24h: number;
+    stuckJobsCount: number;
+    lastSuccessAt: string | null;
+  };
+  mediaEngine: {
+    status: HealthStatusLevel;
+    ffmpegAvailable: boolean;
+    ffmpegVersion: string | null;
+    ffprobeAvailable: boolean;
+    sharpAvailable: boolean;
+    libopus: boolean;
+    libwebpAnim: boolean;
+    tempFileCount: number;
+    diskFreeMb: number | null;
+    diskTotalMb: number | null;
+  };
+  database: {
+    status: HealthStatusLevel;
+    writable: boolean;
+    dbSizeBytes: number;
+    queryErrorCount: number;
+    integrityOk: boolean;
+    lastBackupAt: string | null;
+  };
+  alerts: HealthAlertRecord[];
 }
 
 export interface DashboardOverview {

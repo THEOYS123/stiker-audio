@@ -1,7 +1,17 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Database, RotateCcw, Save, Trash } from 'lucide-react';
 import { api } from '../lib/api';
-import type { BotConfig, CropMode, QualityPreset } from '../shared/types';
+import type {
+  BaileysAutoUpdateMode,
+  BaileysUpdateChannel,
+  BotConfig,
+  BotEmojiLevel,
+  BotPersonality,
+  BotReplyStyle,
+  BotResponseLength,
+  CropMode,
+  QualityPreset,
+} from '../shared/types';
 
 interface SettingsPanelProps {
   token: string;
@@ -38,7 +48,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ token, onConfigUpd
     try {
       const res = await api.updateConfig(token, config);
       setConfig(res.config);
-      setNotice('Konfigurasi bot v1.2.0, batas media, dan welcome message disimpan secara persisten.');
+      setNotice('Konfigurasi bot v1.2.5, gaya percakapan, kebijakan Baileys, dan welcome message disimpan.');
       await onConfigUpdated();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menyimpan konfigurasi.');
@@ -500,6 +510,151 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ token, onConfigUpd
                 className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs font-mono text-white"
               />
             </div>
+          </div>
+        </div>
+
+        {/* Natural Conversation Engine & Baileys Update Policy */}
+        <div className="pt-4 border-t border-slate-800/80 space-y-4">
+          <h3 className="text-sm font-semibold text-white">Gaya Percakapan & Kebijakan Auto-Update Baileys</h3>
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+            <div>
+              <label htmlFor="cfg-personality" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Kepribadian Bot
+              </label>
+              <select
+                id="cfg-personality"
+                value={config.personality}
+                onChange={(e) => setConfig({ ...config, personality: e.target.value as BotPersonality })}
+                className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs text-white"
+              >
+                <option value="casual_id">Santai Indonesia (Gen Z)</option>
+                <option value="friendly">Ramah Standar</option>
+                <option value="formal">Formal</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="cfg-reply-style" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Gaya Balasan
+              </label>
+              <select
+                id="cfg-reply-style"
+                value={config.replyStyle}
+                onChange={(e) => setConfig({ ...config, replyStyle: e.target.value as BotReplyStyle })}
+                className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs text-white"
+              >
+                <option value="natural">Natural</option>
+                <option value="concise">Ringkas</option>
+                <option value="structured">Terstruktur</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="cfg-emoji-level" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Level Emoji
+              </label>
+              <select
+                id="cfg-emoji-level"
+                value={config.emojiLevel}
+                onChange={(e) => setConfig({ ...config, emojiLevel: e.target.value as BotEmojiLevel })}
+                className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs text-white"
+              >
+                <option value="none">Tanpa Emoji</option>
+                <option value="low">Secukupnya (0–2)</option>
+                <option value="medium">Sedang</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="cfg-resp-len" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Panjang Balasan
+              </label>
+              <select
+                id="cfg-resp-len"
+                value={config.responseLength}
+                onChange={(e) => setConfig({ ...config, responseLength: e.target.value as BotResponseLength })}
+                className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs text-white"
+              >
+                <option value="short">Singkat</option>
+                <option value="medium">Sedang</option>
+                <option value="detailed">Detail</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+              <label htmlFor="cfg-baileys-mode" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Mode Auto Update Baileys
+              </label>
+              <select
+                id="cfg-baileys-mode"
+                value={config.baileysAutoUpdateMode}
+                onChange={(e) => setConfig({ ...config, baileysAutoUpdateMode: e.target.value as BaileysAutoUpdateMode })}
+                className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs text-white"
+              >
+                <option value="patch">Patch Otomatis (Minor/Major PR)</option>
+                <option value="minor">Minor via Staging + PR</option>
+                <option value="manual">Manual Cek Saja</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="cfg-baileys-channel" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Channel Rilis Baileys
+              </label>
+              <select
+                id="cfg-baileys-channel"
+                value={config.baileysUpdateChannel}
+                onChange={(e) => setConfig({ ...config, baileysUpdateChannel: e.target.value as BaileysUpdateChannel })}
+                className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs text-white"
+              >
+                <option value="stable">Stable</option>
+                <option value="beta">Beta</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="cfg-baileys-interval" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Interval Cek Update (Jam)
+              </label>
+              <input
+                id="cfg-baileys-interval"
+                type="number"
+                min={1}
+                max={168}
+                value={config.baileysUpdateCheckIntervalHours}
+                onChange={(e) =>
+                  setConfig({ ...config, baileysUpdateCheckIntervalHours: Number(e.target.value) || 24 })
+                }
+                className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs font-mono text-white"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <label className="flex items-center justify-between gap-3 p-3 rounded-lg bg-[#070B14] border border-slate-800 cursor-pointer">
+              <span className="text-xs text-white">Aktifkan Cek Update Terjadwal</span>
+              <input
+                type="checkbox"
+                checked={config.baileysAutoUpdateEnabled}
+                onChange={(e) => setConfig({ ...config, baileysAutoUpdateEnabled: e.target.checked })}
+                className="w-4 h-4 rounded border-slate-600 text-emerald-500"
+              />
+            </label>
+            <label className="flex items-center justify-between gap-3 p-3 rounded-lg bg-[#070B14] border border-slate-800 cursor-pointer">
+              <span className="text-xs text-white">Wajib Staging Precheck</span>
+              <input
+                type="checkbox"
+                checked={config.baileysStagingRequired}
+                onChange={(e) => setConfig({ ...config, baileysStagingRequired: e.target.checked })}
+                className="w-4 h-4 rounded border-slate-600 text-emerald-500"
+              />
+            </label>
+            <label className="flex items-center justify-between gap-3 p-3 rounded-lg bg-[#070B14] border border-slate-800 cursor-pointer">
+              <span className="text-xs text-white">Auto Rollback Jika Gagal</span>
+              <input
+                type="checkbox"
+                checked={config.baileysAutoRollback}
+                onChange={(e) => setConfig({ ...config, baileysAutoRollback: e.target.checked })}
+                className="w-4 h-4 rounded border-slate-600 text-emerald-500"
+              />
+            </label>
           </div>
         </div>
 

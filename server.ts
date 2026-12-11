@@ -14,6 +14,8 @@ import { handleIncomingMessages } from './src/server/bot/messageHandler';
 import { verifyNativeSoundStickerEngine } from './src/services/soundSticker/soundSticker.compatibility';
 import { sessionManager } from './src/server/services/sessionService';
 import { providerRegistry } from './src/services/providers/provider.registry';
+import { evaluateAndNotifyHealthAlerts, setHealthAlertNotifier } from './src/server/services/healthService';
+import { setUpdateOwnerNotifier, startScheduledUpdateChecks } from './src/services/update/update.manager';
 
 async function bootstrapServer() {
   // Initialize SQLite database & initial configuration/owner
@@ -74,6 +76,19 @@ async function bootstrapServer() {
   setBugNotifier(async (jid, text) => {
     await whatsappManager.sendTextMessage(jid, text);
   });
+  const ownerAlertHandler = async (message: string) => {
+    await whatsappManager.sendOwnerAlert(message);
+  };
+  setUpdateOwnerNotifier(ownerAlertHandler);
+  setHealthAlertNotifier(ownerAlertHandler);
+  startScheduledUpdateChecks();
+
+  const healthInterval = setInterval(() => {
+    evaluateAndNotifyHealthAlerts().catch((err) => {
+      logger.warn({ err: sanitizeErrorMessage(err) }, 'Periodic health alert evaluation failed');
+    });
+  }, 10 * 60 * 1000);
+  healthInterval.unref();
 
   const app = express();
   app.disable('x-powered-by');

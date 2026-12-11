@@ -3,16 +3,23 @@ import path from 'node:path';
 import makeWASocket, {
   Browsers,
   DisconnectReason,
-  fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
   useMultiFileAuthState,
   type WAMessage,
   type WASocket,
+  type WAVersion,
 } from '@whiskeysockets/baileys';
 import QRCode from 'qrcode';
 import { appConfig } from '../config';
 import { logger, sanitizeErrorMessage } from '../logger';
-import { normalizePhone } from '../services/adminService';
+import { listAdmins, normalizePhone } from '../services/adminService';
+import {
+  detectProtocolMismatch,
+  markWaVersionWorking,
+  recordProtocolMismatchEvent,
+  resolveCompatibleWaVersion,
+} from '../../services/update/compatibility.manager';
+import { persistPnLidMapping } from './senderIdentity';
 import type { WhatsAppRuntimeStatus } from '../../shared/types';
 
 export type IncomingMessageHandler = (sock: WASocket, messages: WAMessage[]) => Promise<void>;
@@ -51,6 +58,16 @@ export function isStreamRestart515Log(obj: unknown, msg?: string): boolean {
   }
 
   return false;
+}
+
+export function isAppStateMissingKeyLog(obj: unknown, msg?: string): boolean {
+  if (typeof msg === 'string' && msg.includes('blocked on missing key')) {
+    return true;
+  }
+  if (!obj || typeof obj !== 'object') return false;
+  const record = obj as Record<string, unknown>;
+  const errStr = typeof record.error === 'string' ? record.error : '';
+  return errStr.includes('failed to find key') && errStr.includes('to decode');
 }
 
 export function classifyDisconnectAction(
@@ -106,6 +123,14 @@ export function createBaileysLogger(baseLogger: BaileysLoggerLike): BaileysLogge
         );
         return;
       }
+      if (isAppStateMissingKeyLog(obj, msg)) {
+        const rec = (obj && typeof obj === 'object' ? obj : {}) as Record<string, unknown>;
+        baseLogger.info(
+          { collection: rec.name, attempt: rec.attempt, version: rec.version },
+          'Waiting for WhatsApp app-state sync key share; retrying snapshot'
+        );
+        return;
+      }
       if (msg === 'connection errored' && obj && typeof obj === 'object' && 'trace' in obj) {
         const traceText = String((obj as Record<string, unknown>).trace || '');
         const firstLine = traceText.split('\n')[0]?.replace(/^Error:\s*/i, '').trim() || 'socket_closed';
@@ -115,6 +140,14 @@ export function createBaileysLogger(baseLogger: BaileysLoggerLike): BaileysLogge
       forward(baseLogger.info, obj, msg);
     },
     warn(obj: unknown, msg?: string) {
+      if (isAppStateMissingKeyLog(obj, msg)) {
+        const rec = (obj && typeof obj === 'object' ? obj : {}) as Record<string, unknown>;
+        baseLogger.info(
+          { collection: rec.name, attempt: rec.attempt, version: rec.version, parked: true },
+          'App-state sync collection parked until key share arrives from primary device'
+        );
+        return;
+      }
       forward(baseLogger.warn, obj, msg);
     },
     error(obj: unknown, msg?: string) {
@@ -122,6 +155,14 @@ export function createBaileysLogger(baseLogger: BaileysLoggerLike): BaileysLogge
         baseLogger.info(
           { code: '515' },
           'WhatsApp requested expected stream restart (code 515) after pairing'
+        );
+        return;
+      }
+      if (isAppStateMissingKeyLog(obj, msg)) {
+        const rec = (obj && typeof obj === 'object' ? obj : {}) as Record<string, unknown>;
+        baseLogger.info(
+          { collection: rec.name, attempt: rec.attempt, version: rec.version },
+          'App-state sync waiting for sync key share'
         );
         return;
       }
@@ -138,6 +179,8 @@ class WhatsAppConnectionManager {
   private pairingTimer: NodeJS.Timeout | null = null;
   private pendingCredsSave: Promise<void> = Promise.resolve();
   private startedAtMs: number | null = null;
+  private activeWaVersion: WAVersion | null = null;
+  private lastMismatchAlertAtMs = 0;
   private messageHandler: IncomingMessageHandler | null = null;
 
   private status: WhatsAppRuntimeStatus = {
@@ -152,6 +195,14 @@ class WhatsAppConnectionManager {
     lastDisconnectReason: null,
     reconnectAttempts: 0,
     hasRegisteredAuth: false,
+    waWebVersion: null,
+    waWebSource: null,
+    compatibilityStatus: null,
+    lastConnectionUpdateAt: null,
+    lastIncomingMessageAt: null,
+    lastHandledMessageAt: null,
+    lastSuccessConnectAt: null,
+    lastFailedConnectAt: null,
   };
 
   setMessageHandler(handler: IncomingMessageHandler): void {
@@ -179,6 +230,22 @@ class WhatsAppConnectionManager {
     return Math.floor((Date.now() - this.startedAtMs) / 1000);
   }
 
+  async sendOwnerAlert(text: string): Promise<boolean> {
+    if (!this.sock || this.status.connectionState !== 'connected') {
+      return false;
+    }
+    try {
+      const admins = listAdmins();
+      const owner = admins.find((a) => a.role === 'OWNER' && a.isActive) || admins.find((a) => a.isActive);
+      const targetJid = owner?.pnJid || owner?.jid;
+      if (!targetJid) return false;
+      await this.sock.sendMessage(targetJid, { text });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async start(options: { phoneNumber?: string; preferQrFallback?: boolean } = {}): Promise<void> {
     if (this.isStarting || this.sock) {
       logger.info('WhatsApp socket start skipped because a socket is already active or starting');
@@ -202,14 +269,20 @@ class WhatsAppConnectionManager {
       const { state, saveCreds } = await useMultiFileAuthState(appConfig.authDir);
       this.status.hasRegisteredAuth = Boolean(state.creds?.registered);
 
-      let waVersion: [number, number, number] | undefined;
-      try {
-        const latest = await fetchLatestBaileysVersion();
-        waVersion = latest.version;
-        logger.info({ waVersion, isLatest: latest.isLatest }, 'Fetched WhatsApp Web version');
-      } catch (err) {
-        logger.warn({ err: sanitizeErrorMessage(err) }, 'Could not fetch latest Baileys WA version, using default');
-      }
+      const compatResolution = await resolveCompatibleWaVersion();
+      const waVersion = compatResolution.version;
+      this.activeWaVersion = waVersion;
+      this.status.waWebVersion = compatResolution.versionString;
+      this.status.waWebSource = compatResolution.source;
+      this.status.compatibilityStatus = compatResolution.compatibilityStatus;
+      logger.info(
+        {
+          waVersion,
+          source: compatResolution.source,
+          compatibilityStatus: compatResolution.compatibilityStatus,
+        },
+        'Resolved compatible WhatsApp Web version'
+      );
 
       const baileysLogger = createBaileysLogger(
         logger.child({ module: 'baileys' }) as unknown as BaileysLoggerLike
@@ -250,6 +323,7 @@ class WhatsAppConnectionManager {
       sock.ev.on('connection.update', async (update) => {
         if (this.sock !== sock) return;
         const { connection, lastDisconnect, qr } = update;
+        this.status.lastConnectionUpdateAt = new Date().toISOString();
 
         // Prioritize Pairing Code if unregistered and phone number is configured
         if (
@@ -307,7 +381,12 @@ class WhatsAppConnectionManager {
           this.status.connectedJid = sock.user?.id || null;
           this.status.connectedPhone = sock.user?.id ? normalizePhone(sock.user.id) : this.status.pairingPhone;
           this.status.pairingMethod = 'stored_session';
+          this.status.lastSuccessConnectAt = new Date().toISOString();
+          this.status.compatibilityStatus = 'COMPATIBLE';
           this.startedAtMs = Date.now();
+          if (this.activeWaVersion) {
+            markWaVersionWorking(this.activeWaVersion);
+          }
           logger.info({ connectedPhone: this.status.connectedPhone }, 'WhatsApp connection established');
         } else if (connection === 'close') {
           const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
@@ -323,6 +402,7 @@ class WhatsAppConnectionManager {
           const action = classifyDisconnectAction(statusCode, this.intentionalStop);
           if (action === 'logout') {
             this.status.lastDisconnectReason = reasonMsg;
+            this.status.lastFailedConnectAt = new Date().toISOString();
             this.status.connectionState = 'disconnected';
             this.status.connectedJid = null;
             this.status.connectedPhone = null;
@@ -352,15 +432,33 @@ class WhatsAppConnectionManager {
           }
 
           this.status.lastDisconnectReason = reasonMsg;
+          this.status.lastFailedConnectAt = new Date().toISOString();
+
+          if (detectProtocolMismatch(statusCode, reasonMsg)) {
+            this.status.compatibilityStatus = 'MISMATCH_DETECTED';
+            recordProtocolMismatchEvent(`${statusCode ?? 'unknown'}: ${reasonMsg}`);
+            logger.warn({ statusCode, reasonMsg }, 'Detected possible WhatsApp protocol / WA Web version mismatch');
+            if (Date.now() - this.lastMismatchAlertAtMs > 15 * 60 * 1000) {
+              this.lastMismatchAlertAtMs = Date.now();
+            }
+          }
+
           this.scheduleReconnect();
         }
+      });
+
+      sock.ev.on('lid-mapping.update', ({ lid, pn }) => {
+        if (this.sock !== sock) return;
+        persistPnLidMapping(pn, lid);
       });
 
       sock.ev.on('messages.upsert', async (event) => {
         if (this.sock !== sock) return;
         if (event.type !== 'notify' || !this.messageHandler) return;
+        this.status.lastIncomingMessageAt = new Date().toISOString();
         try {
           await this.messageHandler(sock, event.messages);
+          this.status.lastHandledMessageAt = new Date().toISOString();
         } catch (err) {
           logger.error({ err: sanitizeErrorMessage(err) }, 'Unhandled error inside messageHandler');
         }
@@ -368,6 +466,7 @@ class WhatsAppConnectionManager {
     } catch (err) {
       this.status.connectionState = 'disconnected';
       this.status.lastDisconnectReason = sanitizeErrorMessage(err);
+      this.status.lastFailedConnectAt = new Date().toISOString();
       this.sock = null;
       logger.error({ err: this.status.lastDisconnectReason }, 'Failed to start WhatsApp socket');
       if (!this.intentionalStop) {
