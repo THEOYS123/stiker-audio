@@ -2,6 +2,17 @@
 
 Semua perubahan penting pada proyek **STICKER SOUND BOT** didokumentasikan pada file ini.
 
+## [1.2.8] - 2026-12-16
+
+### Added
+- **Image + Sound Studio (`studio`) — 6-Step State Machine**: Alur interaktif `STUDIO_IMAGE_CHOICE` → `STUDIO_SOURCE_CHOICE` (8 sumber termasuk audio, voice note, video extraction, TikTok, Instagram, YouTube, media URL lainnya, atau `fav <no/nama>`) → `STUDIO_AWAITING_MEDIA` → `STUDIO_AUDIO_EDIT` → `STUDIO_PREVIEW` (ringkasan + preview WebP + preview OGG/Opus) → render Native Sound Sticker Field-134 + Field-26 tunggal.
+- **Smart Audio Editor (`audioedit`)**: Pengaturan `trim <start> <end>`, `volume <20-300>`, `loop on|off`, `normalize on|off`, `fade <sec>`, dan `reset` berbasis FFmpeg (`loudnorm`, `afade`, `aloop`, `volume`).
+- **Video + Sound 5-Mode Menu**: Menambahkan opsi `4. Sound Sticker + Loop Audio Asli` (`loop_original`) dan `5. Sound Sticker + Mix Audio` (`mix` audio asli + audio overlay via FFmpeg `amix`), sambil mempertahankan isolasi ketat `-an` pada opsi `3`.
+- **5 Crop Modes (`AUTO | FIT | FILL | CENTER | CIRCULAR`)**: Mode pemotongan gambar & video Sharp/FFmpeg termasuk `AUTO` smart crop dan `CIRCULAR` mask lingkaran transparan 512×512.
+- **Batch Sticker Mode & Sound Favorites**: Perintah `batch` / `selesai` untuk antrean gambar massal serta `soundfav <nama>`, `soundlist`, `fav <no/nama>`, dan `sounddelete <no/nama>` tersimpan per pengguna di tabel `sound_favorites` dan direktori `DATA_DIR/favorites`.
+- **Reddit & Generic Providers**: Registry multi-platform kini mendukung 9 provider (`tiktok`, `direct-media`, `youtube`, `instagram`, `facebook`, `twitter`, `pinterest`, `reddit`, `generic`).
+- **Dashboard Studio Monitor & Admin Studio Commands**: Tab baru *Studio Monitor*, endpoint `GET /api/studio/monitor` & `POST /api/studio/toggle`, serta perintah admin `!studiotoggle`, `!studioinfo`, `!toggleprovider`, dan `!storageinfo`.
+
 ## [1.2.5] - 2026-12-11
 
 ### Fixed

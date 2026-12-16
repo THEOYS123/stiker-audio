@@ -58,15 +58,56 @@ export type InputType = 'tiktok' | 'video' | 'video_audio' | 'image' | 'image_au
 export type OutputType = 'sound_sticker' | 'animated_sticker' | 'static_sticker' | 'fallback_sticker_audio';
 export type JobStatus = 'QUEUED' | 'PROCESSING' | 'UPLOADING' | 'SENDING' | 'SUCCESS' | 'FAILED' | 'CANCELLED';
 
-export type CropMode = 'FIT' | 'FILL' | 'CENTER';
+export type CropMode = 'AUTO' | 'FIT' | 'FILL' | 'CENTER' | 'CIRCULAR';
 export type QualityPreset = 'SMALL' | 'BALANCED' | 'HIGH';
-export type AudioSourceMode = 'original' | 'replacement' | 'attached' | 'none';
+export type AudioSourceMode =
+  | 'original'
+  | 'replacement'
+  | 'attached'
+  | 'mix'
+  | 'loop_original'
+  | 'favorite'
+  | 'url_extracted'
+  | 'none';
+
+export type VideoAudioBehavior = 'original' | 'replace' | 'loop_original' | 'mix' | 'mute';
+
+export interface AudioEditSettings {
+  trimStart: number | null;
+  trimEnd: number | null;
+  loopToFit: boolean;
+  volumePercent: number;
+  normalize: boolean;
+  fadeInSeconds: number;
+  fadeOutSeconds: number;
+}
+
+export type StudioStep =
+  | 'IMAGE_CHOICE'
+  | 'SOURCE_CHOICE'
+  | 'AWAITING_MEDIA'
+  | 'AUDIO_EDIT'
+  | 'PREVIEW'
+  | null;
+
+export interface BatchItem {
+  index: number;
+  mediaPath: string;
+  mimeType?: string;
+  addedAt: string;
+}
 
 export type SessionState =
   | 'MEDIA_RECEIVED'
   | 'AWAITING_MEDIA_CHOICE'
   | 'AWAITING_AUDIO'
   | 'AWAITING_FINAL_CONFIRMATION'
+  | 'STUDIO_IMAGE_CHOICE'
+  | 'STUDIO_SOURCE_CHOICE'
+  | 'STUDIO_AWAITING_MEDIA'
+  | 'STUDIO_AUDIO_EDIT'
+  | 'STUDIO_PREVIEW'
+  | 'BATCH_COLLECTING'
   | 'QUEUED'
   | 'PROCESSING'
   | 'UPLOADING'
@@ -82,7 +123,9 @@ export type SessionSelectedMode =
   | 'static_sticker'
   | 'sound_sticker_original'
   | 'sound_sticker_replace'
-  | 'sound_sticker_image';
+  | 'sound_sticker_image'
+  | 'sound_sticker_mix'
+  | 'sound_sticker_loop_original';
 
 export interface MediaSessionRecord {
   sessionId: string;
@@ -98,6 +141,10 @@ export interface MediaSessionRecord {
   sourceUrl: string | null;
   sessionState: SessionState;
   selectedMode: SessionSelectedMode | null;
+  studioStep: StudioStep;
+  audioEditSettings: AudioEditSettings;
+  videoAudioBehavior: VideoAudioBehavior | null;
+  batchItems: BatchItem[];
   mediaPath: string | null;
   audioPath: string | null;
   audioSource: AudioSourceMode;
@@ -119,8 +166,23 @@ export interface StickerUserSettings {
   userId: string;
   preferredQuality: QualityPreset;
   preferredCrop: CropMode;
+  defaultStickerMode: 'ask' | 'static_sticker' | 'sound_sticker';
+  defaultAudioMode: VideoAudioBehavior;
+  defaultVolumePercent: number;
+  defaultNormalize: boolean;
+  defaultLoopAudio: boolean;
   announcementOptIn: boolean;
   updatedAt: string;
+}
+
+export interface SoundFavoriteRecord {
+  id: string;
+  userId: string;
+  name: string;
+  filePath: string;
+  durationSeconds: number;
+  sizeBytes: number;
+  createdAt: string;
 }
 
 export type PlatformProviderId =
@@ -130,6 +192,8 @@ export type PlatformProviderId =
   | 'youtube'
   | 'twitter'
   | 'pinterest'
+  | 'reddit'
+  | 'generic'
   | 'direct-media';
 
 export type ProviderCapability = 'SUPPORTED' | 'SUPPORTED_WITH_AUTH' | 'METADATA_ONLY' | 'UNSUPPORTED';
@@ -257,6 +321,10 @@ export interface BotConfig {
   soundStickersEnabled: boolean;
   soundStickerNativeOnly: boolean;
   soundStickerAllowFallback: boolean;
+  studioEnabled: boolean;
+  defaultAudioVolume: number;
+  defaultAudioNormalize: boolean;
+  defaultAudioLoop: boolean;
   mediaConfirmationEnabled: boolean;
   defaultVideoMode: 'animated_sticker' | 'sound_sticker_original';
   defaultImageMode: 'static_sticker' | 'sound_sticker_image';
@@ -515,3 +583,52 @@ export interface DashboardOverview {
     broadcastCount: number;
   };
 }
+
+export interface StudioMonitorData {
+  appVersion: string;
+  studioEnabled: boolean;
+  checkedAt: string;
+  jobs: {
+    imagePlusSoundTotal: number;
+    imagePlusSoundSuccess: number;
+    videoPlusSoundTotal: number;
+    nativeSoundStickerSuccess: number;
+    failedJobsTotal: number;
+    averageProcessingMs: number;
+  };
+  sessions: {
+    activeTotal: number;
+    activeStudioTotal: number;
+    awaitingAudio: number;
+    activeBatchTotal: number;
+  };
+  queue: {
+    activeWorkers: number;
+    maxWorkers: number;
+    queuedJobs: number;
+    maxQueueSize: number;
+  };
+  storage: {
+    dataDir: string;
+    dbSizeBytes: number;
+    previewsBytes: number;
+    favoritesBytes: number;
+    tempBytes: number;
+    favoritesCount: number;
+    diskFreeMb: number | null;
+  };
+  audioEngine: {
+    healthy: boolean;
+    ffmpegAvailable: boolean;
+    ffprobeAvailable: boolean;
+    sharpAvailable: boolean;
+    libopus: boolean;
+    libwebpAnim: boolean;
+    nativeField134Ready: boolean;
+    lastTestOk: boolean | null;
+    lastTestAt: string | null;
+  };
+  providers: ProviderStatusRecord[];
+  recentStudioJobs: StickerJobRecord[];
+}
+

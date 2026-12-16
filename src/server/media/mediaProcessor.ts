@@ -6,9 +6,13 @@ import { promisify } from 'node:util';
 import sharp, { type ResizeOptions } from 'sharp';
 import { appConfig } from '../config';
 import { resolveConfinedTempPath } from './security';
-import type { CropMode, MediaCapabilities, QualityPreset } from '../../shared/types';
+import type { AudioEditSettings, CropMode, MediaCapabilities, QualityPreset } from '../../shared/types';
 
 const execFileAsync = promisify(execFile);
+
+const CIRCLE_MASK_SVG_512 = Buffer.from(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><circle cx="256" cy="256" r="254" fill="#ffffff"/></svg>'
+);
 
 export interface ProcessedImageResult {
   webpBuffer: Buffer;
@@ -145,28 +149,91 @@ export function attachStickerExif(
   return Buffer.concat([riffHeader, newChunks]);
 }
 
-function getSharpResizeConfig(cropMode: CropMode = 'FIT'): ResizeOptions {
-  if (cropMode === 'FILL' || cropMode === 'CENTER') {
+async function resolveImageCropOptions(
+  inputBuffer: Buffer,
+  cropMode: CropMode = 'AUTO'
+): Promise<{ resizeCfg: ResizeOptions; circular: boolean }> {
+  if (cropMode === 'CIRCULAR') {
     return {
-      fit: 'cover',
-      position: 'centre',
-      background: { r: 0, g: 0, b: 0, alpha: 0 },
+      resizeCfg: {
+        fit: 'cover',
+        position: 'centre',
+        background: { r: 0, g: 0, b: 0, alpha: 0 },
+      },
+      circular: true,
     };
   }
+  if (cropMode === 'FILL' || cropMode === 'CENTER') {
+    return {
+      resizeCfg: {
+        fit: 'cover',
+        position: 'centre',
+        background: { r: 0, g: 0, b: 0, alpha: 0 },
+      },
+      circular: false,
+    };
+  }
+  if (cropMode === 'FIT') {
+    return {
+      resizeCfg: {
+        fit: 'contain',
+        background: { r: 0, g: 0, b: 0, alpha: 0 },
+      },
+      circular: false,
+    };
+  }
+
+  // AUTO: use smart attention cover if aspect ratio is near-square (0.75..1.33), else transparent contain
+  try {
+    const meta = await sharp(inputBuffer, { failOn: 'none' }).rotate().metadata();
+    const w = meta.width || 0;
+    const h = meta.height || 0;
+    if (w > 0 && h > 0) {
+      const ratio = w / h;
+      if (ratio >= 0.75 && ratio <= 1.33) {
+        return {
+          resizeCfg: {
+            fit: 'cover',
+            position: 'attention',
+            background: { r: 0, g: 0, b: 0, alpha: 0 },
+          },
+          circular: false,
+        };
+      }
+    }
+  } catch {
+    // Fallback to clean FIT
+  }
   return {
-    fit: 'contain',
-    background: { r: 0, g: 0, b: 0, alpha: 0 },
+    resizeCfg: {
+      fit: 'contain',
+      background: { r: 0, g: 0, b: 0, alpha: 0 },
+    },
+    circular: false,
   };
 }
 
-function buildFfmpegScaleFilter(scale: number, cropMode: CropMode = 'FIT'): string {
-  if (cropMode === 'FILL') {
-    return `scale=${scale}:${scale}:force_original_aspect_ratio=increase,crop=${scale}:${scale},setsar=1,format=rgba` +
-      (scale !== 512 ? `,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000` : '');
+function buildFfmpegScaleFilter(scale: number, cropMode: CropMode = 'AUTO', probe?: MediaStreamProbe): string {
+  if (cropMode === 'CIRCULAR' || cropMode === 'FILL') {
+    return (
+      `scale=${scale}:${scale}:force_original_aspect_ratio=increase,crop=${scale}:${scale},setsar=1,format=rgba` +
+      (scale !== 512 ? `,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000` : '')
+    );
   }
   if (cropMode === 'CENTER') {
-    return `crop='min(iw,ih)':'min(iw,ih)',scale=${scale}:${scale},setsar=1,format=rgba` +
-      (scale !== 512 ? `,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000` : '');
+    return (
+      `crop='min(iw,ih)':'min(iw,ih)',scale=${scale}:${scale},setsar=1,format=rgba` +
+      (scale !== 512 ? `,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000` : '')
+    );
+  }
+  if (cropMode === 'AUTO' && probe?.width && probe?.height) {
+    const ratio = probe.width / probe.height;
+    if (ratio >= 0.8 && ratio <= 1.25) {
+      return (
+        `scale=${scale}:${scale}:force_original_aspect_ratio=increase,crop=${scale}:${scale},setsar=1,format=rgba` +
+        (scale !== 512 ? `,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000` : '')
+      );
+    }
   }
   return `scale=${scale}:${scale}:force_original_aspect_ratio=decrease,setsar=1,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
 }
@@ -195,6 +262,40 @@ function getQualityLadder(preset: QualityPreset = 'BALANCED'): Array<{ fps: numb
   ];
 }
 
+async function renderPreparedImagePng(
+  inputBuffer: Buffer,
+  cropMode: CropMode = 'AUTO'
+): Promise<Buffer> {
+  const { resizeCfg, circular } = await resolveImageCropOptions(inputBuffer, cropMode);
+  let pipeline = sharp(inputBuffer, { failOn: 'error' })
+    .rotate()
+    .resize(512, 512, resizeCfg)
+    .ensureAlpha();
+
+  if (circular) {
+    pipeline = pipeline.composite([{ input: CIRCLE_MASK_SVG_512, blend: 'dest-in' }]);
+  }
+
+  return pipeline.png({ compressionLevel: 6 }).toBuffer();
+}
+
+export async function generateImageStickerPreview(
+  inputBuffer: Buffer,
+  cropMode: CropMode = 'AUTO'
+): Promise<ProcessedImageResult> {
+  const preparedPng = await renderPreparedImagePng(inputBuffer, cropMode);
+  const candidate = await sharp(preparedPng)
+    .webp({ quality: 84, alphaQuality: 95, effort: 4 })
+    .toBuffer();
+  const finalBuffer = attachStickerExif(candidate, 'STICKER SOUND BOT', 'Sticker Studio Preview');
+  return {
+    webpBuffer: finalBuffer,
+    width: 512,
+    height: 512,
+    sizeBytes: finalBuffer.length,
+  };
+}
+
 export async function imageToWebpSticker(
   inputBuffer: Buffer,
   options: {
@@ -213,14 +314,12 @@ export async function imageToWebpSticker(
       : options.qualityPreset === 'HIGH'
         ? [95, 85, 72]
         : [85, 72, 58, 42];
-  const resizeCfg = getSharpResizeConfig(options.cropMode || 'FIT');
+  const preparedPng = await renderPreparedImagePng(inputBuffer, options.cropMode || 'AUTO');
 
   let finalBuffer: Buffer | null = null;
   for (const quality of qualities) {
-    const candidate = await sharp(inputBuffer, { failOn: 'error' })
-      .rotate()
-      .resize(512, 512, resizeCfg)
-      .webp({ quality, alphaQuality: 92, effort: 4 })
+    const candidate = await sharp(preparedPng)
+      .webp({ quality, alphaQuality: 94, effort: 4 })
       .toBuffer();
 
     finalBuffer = attachStickerExif(candidate, options.packName, options.publisher);
@@ -256,16 +355,9 @@ export async function imageToAnimatedWebp(
   const runId = crypto.randomBytes(6).toString('hex');
   const pngPath = resolveConfinedTempPath(`img_anim_in_${runId}.png`);
   const outPath = resolveConfinedTempPath(`img_anim_out_${runId}.webp`);
-  const resizeCfg = getSharpResizeConfig(options.cropMode || 'FIT');
 
   try {
-    const normalizedPng = await sharp(inputBuffer, { failOn: 'error' })
-      .rotate()
-      .resize(512, 512, resizeCfg)
-      .ensureAlpha()
-      .png({ compressionLevel: 6 })
-      .toBuffer();
-
+    const normalizedPng = await renderPreparedImagePng(inputBuffer, options.cropMode || 'AUTO');
     fs.writeFileSync(pngPath, normalizedPng);
 
     const qualities =
@@ -439,10 +531,11 @@ export async function videoToAnimatedWebp(
     Math.max(1, options.durationSeconds ?? appConfig.defaultStickerDuration)
   );
   const maxBytes = options.maxBytes ?? appConfig.soundStickerWebpMaxBytes;
-  const cropMode = options.cropMode || 'FIT';
+  const cropMode = options.cropMode || 'AUTO';
   const qualityPreset = options.qualityPreset || 'BALANCED';
   const runId = crypto.randomBytes(6).toString('hex');
   const inputPath = resolveConfinedTempPath(`vid_in_${runId}.bin`);
+  const maskPath = resolveConfinedTempPath(`vid_mask_${runId}.png`);
   const outputPath = resolveConfinedTempPath(`vid_out_${runId}.webp`);
 
   try {
@@ -450,6 +543,11 @@ export async function videoToAnimatedWebp(
     const probe = await probeMediaStream(inputPath);
     if (!probe.hasVideo) {
       throw new Error('File yang dikirim tidak memiliki stream video yang valid.');
+    }
+
+    if (cropMode === 'CIRCULAR') {
+      const maskBuf = await sharp(CIRCLE_MASK_SVG_512).png().toBuffer();
+      fs.writeFileSync(maskPath, maskBuf);
     }
 
     const trimStart =
@@ -465,36 +563,44 @@ export async function videoToAnimatedWebp(
     let resultBuf: Buffer | null = null;
     for (const cfg of attempts) {
       const seekArgs = trimStart > 0 ? ['-ss', String(trimStart)] : [];
-      await execFileAsync(
-        'ffmpeg',
-        [
-          '-y',
-          ...seekArgs,
+      const baseScale = `fps=${cfg.fps},${buildFfmpegScaleFilter(cfg.scale, cropMode, probe)}`;
+
+      const ffmpegArgs: string[] = ['-y', ...seekArgs, '-i', inputPath];
+      if (cropMode === 'CIRCULAR') {
+        ffmpegArgs.push(
           '-i',
-          inputPath,
+          maskPath,
           '-t',
           String(actualDuration),
-          '-vf',
-          `fps=${cfg.fps},${buildFfmpegScaleFilter(cfg.scale, cropMode)}`,
-          '-vcodec',
-          'libwebp',
-          '-lossless',
-          '0',
-          '-compression_level',
-          '4',
-          '-q:v',
-          String(cfg.quality),
-          '-loop',
-          '0',
-          '-preset',
-          'default',
-          '-an',
-          '-vsync',
-          'cfr',
-          outputPath,
-        ],
-        { timeout: 35_000 }
+          '-filter_complex',
+          `[0:v]${baseScale}[vid];[1:v]format=gray[mask];[vid][mask]alphamerge[outv]`,
+          '-map',
+          '[outv]'
+        );
+      } else {
+        ffmpegArgs.push('-t', String(actualDuration), '-vf', baseScale);
+      }
+
+      ffmpegArgs.push(
+        '-vcodec',
+        'libwebp',
+        '-lossless',
+        '0',
+        '-compression_level',
+        '4',
+        '-q:v',
+        String(cfg.quality),
+        '-loop',
+        '0',
+        '-preset',
+        'default',
+        '-an',
+        '-vsync',
+        'cfr',
+        outputPath
       );
+
+      await execFileAsync('ffmpeg', ffmpegArgs, { timeout: 35_000 });
 
       const rawWebp = fs.readFileSync(outputPath);
       resultBuf = attachStickerExif(rawWebp, options.packName, options.publisher);
@@ -515,8 +621,36 @@ export async function videoToAnimatedWebp(
     };
   } finally {
     safeUnlink(inputPath);
+    safeUnlink(maskPath);
     safeUnlink(outputPath);
   }
+}
+
+function buildAudioFilterChain(
+  settings: Partial<AudioEditSettings> | undefined,
+  targetDuration: number
+): string[] {
+  const filters: string[] = [];
+  const volumePct = Number(settings?.volumePercent);
+  if (Number.isFinite(volumePct) && volumePct !== 100) {
+    const clampedVol = Math.min(300, Math.max(20, volumePct));
+    filters.push(`volume=${(clampedVol / 100).toFixed(2)}`);
+  }
+  if (settings?.normalize) {
+    filters.push('dynaudnorm=f=150:g=15');
+  }
+  const fadeIn = Number(settings?.fadeInSeconds);
+  if (Number.isFinite(fadeIn) && fadeIn > 0) {
+    const clampedIn = Math.min(3, Math.max(0.1, fadeIn));
+    filters.push(`afade=t=in:st=0:d=${clampedIn.toFixed(2)}`);
+  }
+  const fadeOut = Number(settings?.fadeOutSeconds);
+  if (Number.isFinite(fadeOut) && fadeOut > 0 && targetDuration > 0.3) {
+    const clampedOut = Math.min(3, Math.max(0.1, Math.min(fadeOut, targetDuration * 0.5)));
+    const startOut = Math.max(0, targetDuration - clampedOut);
+    filters.push(`afade=t=out:st=${startOut.toFixed(2)}:d=${clampedOut.toFixed(2)}`);
+  }
+  return filters;
 }
 
 async function encodeOpusFromPath(
@@ -525,7 +659,9 @@ async function encodeOpusFromPath(
   targetDuration: number,
   maxBytes: number,
   seekSeconds = 0,
-  qualityPreset: QualityPreset = 'BALANCED'
+  qualityPreset: QualityPreset = 'BALANCED',
+  audioFilters: string[] = [],
+  streamLoop = false
 ): Promise<Buffer> {
   const bitrates =
     qualityPreset === 'HIGH'
@@ -535,12 +671,15 @@ async function encodeOpusFromPath(
         : ['64k', '48k', '32k', '24k'];
   let opusBuf: Buffer | null = null;
   const seekArgs = seekSeconds > 0 ? ['-ss', String(seekSeconds)] : [];
+  const loopArgs = streamLoop ? ['-stream_loop', '-1'] : [];
+  const filterArgs = audioFilters.length > 0 ? ['-af', audioFilters.join(',')] : [];
 
   for (const br of bitrates) {
     await execFileAsync(
       'ffmpeg',
       [
         '-y',
+        ...loopArgs,
         ...seekArgs,
         '-i',
         sourcePath,
@@ -551,6 +690,7 @@ async function encodeOpusFromPath(
         '-dn',
         '-map',
         '0:a:0',
+        ...filterArgs,
         '-c:a',
         'libopus',
         '-b:a',
@@ -590,6 +730,7 @@ export async function audioToOpus(
     qualityPreset?: QualityPreset;
     maxBytes?: number;
     twoPass?: boolean;
+    audioEdit?: Partial<AudioEditSettings>;
   } = {}
 ): Promise<ProcessedAudioResult> {
   const maxDuration = Math.min(
@@ -611,23 +752,41 @@ export async function audioToOpus(
     }
 
     const trimStart =
-      typeof options.trimStartSeconds === 'number' && options.trimStartSeconds >= 0 ? options.trimStartSeconds : 0;
-    const requestedTrimDur =
-      typeof options.trimEndSeconds === 'number' && options.trimEndSeconds > trimStart
-        ? options.trimEndSeconds - trimStart
-        : null;
+      typeof options.audioEdit?.trimStart === 'number' && options.audioEdit.trimStart >= 0
+        ? options.audioEdit.trimStart
+        : typeof options.trimStartSeconds === 'number' && options.trimStartSeconds >= 0
+          ? options.trimStartSeconds
+          : 0;
+    const rawTrimEnd =
+      typeof options.audioEdit?.trimEnd === 'number' && options.audioEdit.trimEnd > trimStart
+        ? options.audioEdit.trimEnd
+        : typeof options.trimEndSeconds === 'number' && options.trimEndSeconds > trimStart
+          ? options.trimEndSeconds
+          : null;
+
+    const requestedTrimDur = rawTrimEnd ? rawTrimEnd - trimStart : null;
     const availableDuration = probe.durationSeconds > 0 ? Math.max(0.5, probe.durationSeconds - trimStart) : maxDuration;
-    const targetDuration = Math.min(
-      maxDuration,
-      requestedTrimDur ? Math.min(requestedTrimDur, availableDuration) : availableDuration
-    );
+    const shouldLoop = Boolean(options.audioEdit?.loopToFit) && availableDuration < maxDuration;
+    const targetDuration = shouldLoop
+      ? maxDuration
+      : Math.min(maxDuration, requestedTrimDur ? Math.min(requestedTrimDur, availableDuration) : availableDuration);
+    const audioFilters = buildAudioFilterChain(options.audioEdit, targetDuration);
 
     let opusBuf: Buffer | null = null;
     let verified: MediaStreamProbe | null = null;
 
-    if (!options.twoPass) {
+    if (!options.twoPass && !shouldLoop) {
       try {
-        opusBuf = await encodeOpusFromPath(inputPath, outputPath, targetDuration, maxBytes, trimStart, qualityPreset);
+        opusBuf = await encodeOpusFromPath(
+          inputPath,
+          outputPath,
+          targetDuration,
+          maxBytes,
+          trimStart,
+          qualityPreset,
+          audioFilters,
+          false
+        );
         verified = await probeMediaStream(outputPath);
         if (verified.hasVideo || !verified.hasAudio || verified.audioCodec !== 'opus' || verified.durationSeconds <= 0) {
           opusBuf = null;
@@ -639,6 +798,10 @@ export async function audioToOpus(
 
     if (!opusBuf) {
       const seekArgs = trimStart > 0 ? ['-ss', String(trimStart)] : [];
+      const segmentLimit = shouldLoop
+        ? Math.min(availableDuration, requestedTrimDur ?? availableDuration)
+        : targetDuration;
+
       await execFileAsync(
         'ffmpeg',
         [
@@ -647,7 +810,7 @@ export async function audioToOpus(
           '-i',
           inputPath,
           '-t',
-          String(targetDuration),
+          String(Math.max(0.4, segmentLimit)),
           '-vn',
           '-sn',
           '-dn',
@@ -664,7 +827,16 @@ export async function audioToOpus(
         { timeout: 25_000 }
       );
 
-      opusBuf = await encodeOpusFromPath(wavPath, outputPath, targetDuration, maxBytes, 0, qualityPreset);
+      opusBuf = await encodeOpusFromPath(
+        wavPath,
+        outputPath,
+        targetDuration,
+        maxBytes,
+        0,
+        qualityPreset,
+        audioFilters,
+        shouldLoop
+      );
       verified = await probeMediaStream(outputPath);
     }
 
@@ -688,6 +860,163 @@ export async function audioToOpus(
   }
 }
 
+export async function processAudioWithEditor(
+  inputBuffer: Buffer,
+  options: {
+    audioEdit?: Partial<AudioEditSettings>;
+    maxDurationSeconds?: number;
+    qualityPreset?: QualityPreset;
+    maxBytes?: number;
+  } = {}
+): Promise<ProcessedAudioResult> {
+  return audioToOpus(inputBuffer, {
+    maxDurationSeconds: options.maxDurationSeconds ?? appConfig.soundStickerAudioMaxSeconds,
+    trimStartSeconds: options.audioEdit?.trimStart ?? null,
+    trimEndSeconds: options.audioEdit?.trimEnd ?? null,
+    qualityPreset: options.qualityPreset || 'BALANCED',
+    maxBytes: options.maxBytes,
+    audioEdit: options.audioEdit,
+  });
+}
+
+export async function extractAudioFromVideo(
+  videoBuffer: Buffer,
+  options: {
+    maxDurationSeconds?: number;
+    audioEdit?: Partial<AudioEditSettings>;
+    qualityPreset?: QualityPreset;
+  } = {}
+): Promise<ProcessedAudioResult> {
+  const runId = crypto.randomBytes(6).toString('hex');
+  const videoPath = resolveConfinedTempPath(`vextract_${runId}.bin`);
+  try {
+    fs.writeFileSync(videoPath, videoBuffer);
+    const probe = await probeMediaStream(videoPath);
+    if (!probe.hasAudio) {
+      throw new Error('Video tidak memiliki stream audio untuk diekstrak.');
+    }
+  } finally {
+    safeUnlink(videoPath);
+  }
+
+  return audioToOpus(videoBuffer, {
+    maxDurationSeconds: options.maxDurationSeconds ?? appConfig.soundStickerAudioMaxSeconds,
+    qualityPreset: options.qualityPreset || 'BALANCED',
+    audioEdit: options.audioEdit,
+    twoPass: true,
+  });
+}
+
+export async function mixAudioTracksToOpus(
+  primaryMediaBuffer: Buffer,
+  overlayAudioBuffer: Buffer,
+  options: {
+    maxDurationSeconds?: number;
+    qualityPreset?: QualityPreset;
+    maxBytes?: number;
+    audioEdit?: Partial<AudioEditSettings>;
+  } = {}
+): Promise<ProcessedAudioResult> {
+  const maxDuration = Math.min(
+    30,
+    Math.max(1, options.maxDurationSeconds ?? appConfig.soundStickerAudioMaxSeconds)
+  );
+  const maxBytes = options.maxBytes ?? 512 * 1024;
+  const qualityPreset = options.qualityPreset || 'BALANCED';
+  const runId = crypto.randomBytes(6).toString('hex');
+  const primaryPath = resolveConfinedTempPath(`mix_a_${runId}.bin`);
+  const overlayPath = resolveConfinedTempPath(`mix_b_${runId}.bin`);
+  const mixedWavPath = resolveConfinedTempPath(`mix_mid_${runId}.wav`);
+  const outputPath = resolveConfinedTempPath(`mix_out_${runId}.ogg`);
+
+  try {
+    fs.writeFileSync(primaryPath, primaryMediaBuffer);
+    fs.writeFileSync(overlayPath, overlayAudioBuffer);
+
+    const probePrimary = await probeMediaStream(primaryPath);
+    const probeOverlay = await probeMediaStream(overlayPath);
+    if (!probePrimary.hasAudio) {
+      throw new Error('Video/audio utama tidak memiliki stream audio untuk di-mix.');
+    }
+    if (!probeOverlay.hasAudio) {
+      throw new Error('Audio tambahan tidak valid untuk di-mix.');
+    }
+
+    const targetDuration = Math.min(
+      maxDuration,
+      Math.max(1, probePrimary.durationSeconds > 0 ? probePrimary.durationSeconds : maxDuration)
+    );
+
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-i',
+        primaryPath,
+        '-stream_loop',
+        '-1',
+        '-i',
+        overlayPath,
+        '-t',
+        String(targetDuration),
+        '-filter_complex',
+        '[0:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=mono[a0];[1:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=mono,volume=0.85[a1];[a0][a1]amix=inputs=2:duration=first:dropout_transition=2,dynaudnorm=f=150:g=15[outa]',
+        '-map',
+        '[outa]',
+        '-ar',
+        '48000',
+        '-ac',
+        '1',
+        '-c:a',
+        'pcm_s16le',
+        mixedWavPath,
+      ],
+      { timeout: 30_000 }
+    );
+
+    const audioFilters = buildAudioFilterChain(options.audioEdit, targetDuration);
+    const opusBuf = await encodeOpusFromPath(
+      mixedWavPath,
+      outputPath,
+      targetDuration,
+      maxBytes,
+      0,
+      qualityPreset,
+      audioFilters,
+      false
+    );
+    const verified = await probeMediaStream(outputPath);
+    if (!verified || verified.hasVideo || !verified.hasAudio || verified.audioCodec !== 'opus') {
+      throw new Error('Hasil mixing audio gagal validasi OGG/Opus.');
+    }
+
+    return {
+      opusBuffer: opusBuf,
+      mimetype: 'audio/ogg; codecs=opus',
+      durationSeconds: verified.durationSeconds || targetDuration,
+      sizeBytes: opusBuf.length,
+      codec: 'opus',
+    };
+  } finally {
+    safeUnlink(primaryPath);
+    safeUnlink(overlayPath);
+    safeUnlink(mixedWavPath);
+    safeUnlink(outputPath);
+  }
+}
+
+export async function generateAudioPreviewOpus(
+  audioBuffer: Buffer,
+  audioEdit?: Partial<AudioEditSettings>,
+  maxDurationSeconds = appConfig.soundStickerAudioMaxSeconds
+): Promise<ProcessedAudioResult> {
+  return processAudioWithEditor(audioBuffer, {
+    audioEdit,
+    maxDurationSeconds,
+    qualityPreset: 'BALANCED',
+  });
+}
+
 export function saveStickerPreview(jobId: string, webpBuffer: Buffer): string {
   const safeName = `${path.basename(jobId).replace(/[^a-zA-Z0-9_-]/g, '_')}.webp`;
   const dir = path.resolve(appConfig.stickerPreviewDir);
@@ -707,3 +1036,4 @@ function safeUnlink(filePath: string): void {
     // Ignore cleanup errors
   }
 }
+

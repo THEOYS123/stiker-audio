@@ -65,6 +65,13 @@ export interface AppConfig {
   maxQueueSize: number;
   maxFfmpegWorkers: number;
   retryMediaDir: string;
+  favoritesDir: string;
+  studioEnabled: boolean;
+  defaultAudioVolume: number;
+  defaultAudioNormalize: boolean;
+  defaultAudioLoop: boolean;
+  maxFavoritesPerUser: number;
+  maxBatchItems: number;
   botLanguage: 'id' | 'en';
   botPersonality: 'casual_id' | 'friendly' | 'formal';
   botReplyStyle: 'natural' | 'concise' | 'structured';
@@ -84,11 +91,12 @@ const authDir = resolveWritableDir(process.env.AUTH_DIR || path.join(dataDir, 'a
 const tempDir = resolveWritableDir(process.env.TEMP_DIR, 'tmp/sticker-bot');
 const stickerPreviewDir = resolveWritableDir(path.join(dataDir, 'previews'), 'data/previews');
 const retryMediaDir = resolveWritableDir(path.join(dataDir, 'retry_media'), 'data/retry_media');
+const favoritesDir = resolveWritableDir(path.join(dataDir, 'favorites'), 'data/favorites');
 
 export const appConfig: AppConfig = {
   port: parsePositiveInt(process.env.PORT, 3000),
   nodeEnv: process.env.NODE_ENV || 'development',
-  appVersion: '1.2.5',
+  appVersion: '1.2.8',
   waPhoneNumber: (process.env.WA_PHONE_NUMBER || '').replace(/\D/g, ''),
   ownerJid: (process.env.OWNER_JID || process.env.ADMIN_JID || '').trim(),
   adminJid: (process.env.ADMIN_JID || process.env.OWNER_JID || '').trim(),
@@ -117,6 +125,13 @@ export const appConfig: AppConfig = {
   maxQueueSize: parsePositiveInt(process.env.MAX_QUEUE_SIZE, 20),
   maxFfmpegWorkers: Math.min(6, parsePositiveInt(process.env.MAX_FFMPEG_WORKERS, 2)),
   retryMediaDir,
+  favoritesDir,
+  studioEnabled: parseBoolEnv(process.env.STUDIO_ENABLED, true),
+  defaultAudioVolume: Math.min(300, Math.max(20, parsePositiveInt(process.env.DEFAULT_AUDIO_VOLUME, 100))),
+  defaultAudioNormalize: parseBoolEnv(process.env.DEFAULT_AUDIO_NORMALIZE, false),
+  defaultAudioLoop: parseBoolEnv(process.env.DEFAULT_AUDIO_LOOP, false),
+  maxFavoritesPerUser: parsePositiveInt(process.env.MAX_FAVORITES_PER_USER, 15),
+  maxBatchItems: parsePositiveInt(process.env.MAX_BATCH_ITEMS, 8),
   botLanguage: process.env.BOT_LANGUAGE?.toLowerCase() === 'en' ? 'en' : 'id',
   botPersonality:
     process.env.BOT_PERSONALITY === 'formal'

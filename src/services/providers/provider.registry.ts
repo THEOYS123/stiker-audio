@@ -4,9 +4,11 @@ import { assertSafePublicUrl } from '../../server/media/security';
 import type { PlatformProviderId, ProviderCapability, ProviderStatusRecord } from '../../shared/types';
 import { directMediaProvider } from './direct-media.provider';
 import { facebookProvider } from './facebook.provider';
+import { genericProvider } from './generic.provider';
 import { instagramProvider, NON_DOWNLOADABLE_PROVIDER_MESSAGE } from './instagram.provider';
 import { pinterestProvider } from './pinterest.provider';
 import type { PlatformProvider, ProviderResolveOutcome } from './provider.interface';
+import { redditProvider } from './reddit.provider';
 import { tiktokProvider } from './tiktok.provider';
 import { twitterProvider } from './twitter.provider';
 import { youtubeProvider } from './youtube.provider';
@@ -19,6 +21,8 @@ const ALL_PROVIDERS: PlatformProvider[] = [
   facebookProvider,
   twitterProvider,
   pinterestProvider,
+  redditProvider,
+  genericProvider,
 ];
 
 function mapProviderRow(r: Record<string, unknown>): ProviderStatusRecord {

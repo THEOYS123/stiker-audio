@@ -1,4 +1,4 @@
-import type { CropMode, QualityPreset } from '../../shared/types';
+import type { AudioEditSettings, CropMode, QualityPreset } from '../../shared/types';
 
 export interface ParsedBotCommand {
   command: string;
@@ -14,6 +14,18 @@ const USER_COMMANDS = new Set([
   'stiker',
   'sticker',
   'sound',
+  'studio',
+  'batch',
+  'selesai',
+  'audioedit',
+  'soundfav',
+  'soundlist',
+  'sounddelete',
+  'preview',
+  'lanjut',
+  'reset',
+  'video',
+  'image',
   'status',
   'info',
   'batal',
@@ -73,6 +85,10 @@ const ADMIN_COMMANDS = new Set([
   'updatecheck',
   'updatehistory',
   'updatehealth',
+  'studiotoggle',
+  'studioinfo',
+  'toggleprovider',
+  'storageinfo',
 ]);
 
 /**
@@ -99,6 +115,9 @@ export function parseBotCommand(rawText: string, options: { allowUnprefixedAdmin
   const argsText = firstSpace === -1 ? '' : body.slice(firstSpace + 1).trim();
 
   if (USER_COMMANDS.has(token)) {
+    if ((token === 'video' || token === 'image') && prefixUsed === '' && argsText.length > 0) {
+      return null;
+    }
     return {
       command: token,
       argsText,
@@ -203,8 +222,17 @@ export function parseTrimRange(
 
 export function parseCropArg(argsText: string): CropMode | null {
   const normalized = argsText.trim().toUpperCase();
-  if (normalized === 'FIT' || normalized === 'FILL' || normalized === 'CENTER') {
+  if (
+    normalized === 'AUTO' ||
+    normalized === 'FIT' ||
+    normalized === 'FILL' ||
+    normalized === 'CENTER' ||
+    normalized === 'CIRCULAR'
+  ) {
     return normalized;
+  }
+  if (normalized === 'CIRCLE' || normalized === 'BULAT') {
+    return 'CIRCULAR';
   }
   return null;
 }
@@ -216,3 +244,96 @@ export function parseQualityArg(argsText: string): QualityPreset | null {
   if (normalized === 'HIGH' || normalized === 'TINGGI' || normalized === 'HD') return 'HIGH';
   return null;
 }
+
+export type AudioEditAction =
+  | { kind: 'show_menu' }
+  | { kind: 'reset' }
+  | { kind: 'patch'; patch: Partial<AudioEditSettings>; summary: string }
+  | { kind: 'error'; error: string };
+
+export function parseAudioEditCommand(
+  argsText: string,
+  maxDurationSeconds = 10
+): AudioEditAction {
+  const trimmed = argsText.trim();
+  if (!trimmed) return { kind: 'show_menu' };
+
+  const parts = trimmed.split(/\s+/);
+  const sub = parts[0].toLowerCase();
+  const rest = parts.slice(1).join(' ').trim();
+
+  if (sub === 'reset') {
+    return { kind: 'reset' };
+  }
+
+  if (sub === 'trim' || sub === 'potong') {
+    const parsed = parseTrimRange(rest, maxDurationSeconds);
+    if (!parsed.ok) return { kind: 'error', error: parsed.error };
+    return {
+      kind: 'patch',
+      patch: { trimStart: parsed.startSeconds, trimEnd: parsed.endSeconds },
+      summary: `Trim audio diatur ke ${parsed.formatted}`,
+    };
+  }
+
+  if (sub === 'loop' || sub === 'ulang') {
+    const val = rest.toLowerCase();
+    const nextLoop = val === '' || val === 'on' || val === 'ya' || val === '1' || val === 'true';
+    const isOff = val === 'off' || val === 'tidak' || val === '0' || val === 'false';
+    return {
+      kind: 'patch',
+      patch: { loopToFit: !isOff && nextLoop },
+      summary: `Loop audio ${!isOff && nextLoop ? 'diaktifkan' : 'dimatikan'}`,
+    };
+  }
+
+  if (sub === 'vol' || sub === 'volume') {
+    const raw = Number.parseFloat(rest.replace(/%$/, ''));
+    if (!Number.isFinite(raw)) {
+      return { kind: 'error', error: 'Format volume: *audioedit volume 150* (rentang 20-300%).' };
+    }
+    const clamped = Math.min(300, Math.max(20, Math.round(raw)));
+    return {
+      kind: 'patch',
+      patch: { volumePercent: clamped },
+      summary: `Volume audio diatur ke ${clamped}%`,
+    };
+  }
+
+  if (sub === 'normalize' || sub === 'norm') {
+    const val = rest.toLowerCase();
+    const isOff = val === 'off' || val === 'tidak' || val === '0' || val === 'false';
+    return {
+      kind: 'patch',
+      patch: { normalize: !isOff },
+      summary: `Audio normalization ${!isOff ? 'diaktifkan' : 'dimatikan'}`,
+    };
+  }
+
+  if (sub === 'fade') {
+    const fadeNums = rest.split(/\s+/).filter(Boolean).map((n) => Number.parseFloat(n.replace(/s$/i, '')));
+    if (fadeNums.length === 0 || fadeNums.some((n) => !Number.isFinite(n) || n < 0)) {
+      return { kind: 'error', error: 'Format fade: *audioedit fade 0.5 0.5* (fade-in dan fade-out dalam detik, maks 3s).' };
+    }
+    const fadeIn = Math.min(3, Math.max(0, Math.round(fadeNums[0] * 10) / 10));
+    const fadeOut = fadeNums.length > 1 ? Math.min(3, Math.max(0, Math.round(fadeNums[1] * 10) / 10)) : fadeIn;
+    return {
+      kind: 'patch',
+      patch: { fadeInSeconds: fadeIn, fadeOutSeconds: fadeOut },
+      summary: `Fade in ${fadeIn}s / Fade out ${fadeOut}s`,
+    };
+  }
+
+  return {
+    kind: 'error',
+    error:
+      'Sub-perintah audioedit tidak dikenal. Gunakan:\n' +
+      '• *audioedit trim 00:01-00:05*\n' +
+      '• *audioedit volume 150*\n' +
+      '• *audioedit loop on/off*\n' +
+      '• *audioedit normalize on/off*\n' +
+      '• *audioedit fade 0.5 0.5*\n' +
+      '• *audioedit reset*',
+  };
+}
+

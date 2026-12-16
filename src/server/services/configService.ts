@@ -31,7 +31,9 @@ Type *menu* to see all commands.
 Bot update announcements are active automatically. Type *stopinfo* anytime if you want to opt out.`;
 
 function parseCropMode(value: unknown, fallback: CropMode = 'FIT'): CropMode {
-  return value === 'FIT' || value === 'FILL' || value === 'CENTER' ? value : fallback;
+  return value === 'AUTO' || value === 'FIT' || value === 'FILL' || value === 'CENTER' || value === 'CIRCULAR'
+    ? value
+    : fallback;
 }
 
 function parseQualityPreset(value: unknown, fallback: QualityPreset = 'BALANCED'): QualityPreset {
@@ -44,9 +46,9 @@ function getDefaultBotConfig(): BotConfig {
     welcomeTitle: 'Selamat Datang di STICKER SOUND BOT',
     welcomeMessage: appConfig.botLanguage === 'en' ? DEFAULT_WELCOME_MESSAGE_EN : DEFAULT_WELCOME_MESSAGE_ID,
     description:
-      'Bot WhatsApp v1.2.5 untuk pembuatan stiker statis, animated sticker, audio replacement, dan native sound sticker.',
-    footer: 'STICKER SOUND BOT v1.2.5 · Ketik menu untuk bantuan',
-    infoText: 'Bot pembuat stiker & sound sticker otomatis berbasis Node.js, FFmpeg, Sharp, dan Baileys Native Field 134.',
+      'Ultimate Sound Sticker Studio v1.2.8 — stiker statis, animated sticker, Image + Sound Studio, Smart Audio Editor, multi-platform URL, dan native sound sticker.',
+    footer: 'STICKER SOUND BOT v1.2.8 · Ketik menu untuk bantuan',
+    infoText: 'Bot pembuat stiker & sound sticker studio otomatis berbasis Node.js, FFmpeg, Sharp, dan Baileys Native Field 134.',
     language: appConfig.botLanguage,
     communicationStyle: appConfig.botPersonality === 'formal' ? 'formal' : 'friendly',
     personality: appConfig.botPersonality,
@@ -56,6 +58,10 @@ function getDefaultBotConfig(): BotConfig {
     soundStickersEnabled: appConfig.soundStickersEnabled,
     soundStickerNativeOnly: appConfig.soundStickerNativeOnly,
     soundStickerAllowFallback: appConfig.soundStickerAllowFallback,
+    studioEnabled: appConfig.studioEnabled,
+    defaultAudioVolume: appConfig.defaultAudioVolume,
+    defaultAudioNormalize: appConfig.defaultAudioNormalize,
+    defaultAudioLoop: appConfig.defaultAudioLoop,
     mediaConfirmationEnabled: appConfig.mediaConfirmationEnabled,
     defaultVideoMode: 'sound_sticker_original',
     defaultImageMode: 'static_sticker',
@@ -112,6 +118,10 @@ function mapRowToConfig(row: Record<string, unknown>): BotConfig {
     soundStickerNativeOnly:
       row.sound_sticker_native_only !== undefined ? Boolean(row.sound_sticker_native_only) : true,
     soundStickerAllowFallback: Boolean(row.sound_sticker_allow_fallback),
+    studioEnabled: row.studio_enabled !== undefined ? Boolean(row.studio_enabled) : true,
+    defaultAudioVolume: Number(row.default_audio_volume) || appConfig.defaultAudioVolume,
+    defaultAudioNormalize: Boolean(row.default_audio_normalize),
+    defaultAudioLoop: Boolean(row.default_audio_loop),
     mediaConfirmationEnabled:
       row.media_confirmation_enabled !== undefined ? Boolean(row.media_confirmation_enabled) : true,
     defaultVideoMode:
@@ -159,6 +169,7 @@ export function getBotConfig(): BotConfig {
         id, bot_name, welcome_title, welcome_message, description, footer,
         info_text, language, communication_style, personality, reply_style, emoji_level, response_length,
         sound_stickers_enabled, sound_sticker_native_only, sound_sticker_allow_fallback,
+        studio_enabled, default_audio_volume, default_audio_normalize, default_audio_loop,
         media_confirmation_enabled, default_video_mode, default_image_mode,
         session_ttl_seconds, max_video_size_mb, max_image_size_mb, max_audio_size_mb,
         max_sticker_duration, max_concurrent_jobs_per_user, cooldown_seconds, max_queue_size,
@@ -166,7 +177,7 @@ export function getBotConfig(): BotConfig {
         baileys_auto_update_enabled, baileys_update_channel, baileys_auto_update_mode,
         baileys_auto_deploy, baileys_update_check_interval_hours, baileys_staging_required, baileys_auto_rollback,
         updated_at
-      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       def.botName,
       def.welcomeTitle,
@@ -183,6 +194,10 @@ export function getBotConfig(): BotConfig {
       def.soundStickersEnabled ? 1 : 0,
       def.soundStickerNativeOnly ? 1 : 0,
       def.soundStickerAllowFallback ? 1 : 0,
+      def.studioEnabled ? 1 : 0,
+      def.defaultAudioVolume,
+      def.defaultAudioNormalize ? 1 : 0,
+      def.defaultAudioLoop ? 1 : 0,
       def.mediaConfirmationEnabled ? 1 : 0,
       def.defaultVideoMode,
       def.defaultImageMode,
@@ -259,6 +274,12 @@ export function updateBotConfig(patch: Partial<Omit<BotConfig, 'updatedAt'>>): B
       typeof patch.soundStickerAllowFallback === 'boolean'
         ? patch.soundStickerAllowFallback
         : current.soundStickerAllowFallback,
+    studioEnabled: typeof patch.studioEnabled === 'boolean' ? patch.studioEnabled : current.studioEnabled,
+    defaultAudioVolume: clampInt(patch.defaultAudioVolume, 20, 300, current.defaultAudioVolume),
+    defaultAudioNormalize:
+      typeof patch.defaultAudioNormalize === 'boolean' ? patch.defaultAudioNormalize : current.defaultAudioNormalize,
+    defaultAudioLoop:
+      typeof patch.defaultAudioLoop === 'boolean' ? patch.defaultAudioLoop : current.defaultAudioLoop,
     mediaConfirmationEnabled:
       typeof patch.mediaConfirmationEnabled === 'boolean'
         ? patch.mediaConfirmationEnabled
@@ -335,6 +356,10 @@ export function updateBotConfig(patch: Partial<Omit<BotConfig, 'updatedAt'>>): B
       sound_stickers_enabled = ?,
       sound_sticker_native_only = ?,
       sound_sticker_allow_fallback = ?,
+      studio_enabled = ?,
+      default_audio_volume = ?,
+      default_audio_normalize = ?,
+      default_audio_loop = ?,
       media_confirmation_enabled = ?,
       default_video_mode = ?,
       default_image_mode = ?,
@@ -375,6 +400,10 @@ export function updateBotConfig(patch: Partial<Omit<BotConfig, 'updatedAt'>>): B
     next.soundStickersEnabled ? 1 : 0,
     next.soundStickerNativeOnly ? 1 : 0,
     next.soundStickerAllowFallback ? 1 : 0,
+    next.studioEnabled ? 1 : 0,
+    next.defaultAudioVolume,
+    next.defaultAudioNormalize ? 1 : 0,
+    next.defaultAudioLoop ? 1 : 0,
     next.mediaConfirmationEnabled ? 1 : 0,
     next.defaultVideoMode,
     next.defaultImageMode,

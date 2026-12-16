@@ -237,6 +237,12 @@ export const OperationsPanel: React.FC<OperationsPanelProps> = ({ token }) => {
               <option value="ACTIVE">Sesi Aktif</option>
               <option value="AWAITING_MEDIA_CHOICE">Awaiting Choice</option>
               <option value="AWAITING_AUDIO">Awaiting Audio</option>
+              <option value="STUDIO_IMAGE_CHOICE">Studio: Image Choice</option>
+              <option value="STUDIO_SOURCE_CHOICE">Studio: Source Choice</option>
+              <option value="STUDIO_AWAITING_MEDIA">Studio: Awaiting Audio/Media</option>
+              <option value="STUDIO_AUDIO_EDIT">Studio: Audio Editor</option>
+              <option value="STUDIO_PREVIEW">Studio: Preview</option>
+              <option value="BATCH_COLLECTING">Batch Collecting</option>
               <option value="PROCESSING">Processing</option>
               <option value="EXPIRED">Expired</option>
               <option value="ALL">Semua Sesi</option>
@@ -415,6 +421,7 @@ export const OperationsPanel: React.FC<OperationsPanelProps> = ({ token }) => {
                 <option value="image">Gambar</option>
                 <option value="image_audio">Gambar + Audio</option>
                 <option value="tiktok">TikTok</option>
+                <option value="url">Link Media (URL)</option>
               </select>
             </div>
           </div>

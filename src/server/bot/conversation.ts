@@ -1,12 +1,17 @@
-import type { BotConfig, BotEmojiLevel, BotPersonality } from '../../shared/types';
+import type {
+  AudioEditSettings,
+  BotConfig,
+  BotEmojiLevel,
+  BotPersonality,
+  MediaSessionRecord,
+  SoundFavoriteRecord,
+} from '../../shared/types';
 
 function applyEmojiPolicy(text: string, level: BotEmojiLevel, serious = false): string {
   if (level === 'none' || serious) {
-    // Strip leading decorative emojis for clean serious/no-emoji replies
     return text.replace(/^[\p{Extended_Pictographic}\uFE0F\u200D]+\s*/gu, '').trim();
   }
   if (level === 'low') {
-    // Allow at most 1-2 emojis total across the whole message
     let seen = 0;
     return text.replace(/[\p{Extended_Pictographic}]/gu, (match) => {
       seen += 1;
@@ -104,32 +109,38 @@ export function formatVideoChoicePrompt(params: {
     ? `🎬 *VIDEO BERHASIL DITERIMA!*\n\n` +
       `What sticker would you like to make?\n\n` +
       `1. *Animated Sticker* — silent animated sticker\n` +
-      `2. *Sound Sticker* — keeps original audio${params.hasOriginalAudio ? '' : ' _(unavailable — silent video)_'}\n` +
-      `3. *Sound Sticker + Audio Baru* — replace sound with your own audio\n` +
+      `2. *Sound Sticker* — original video audio${params.hasOriginalAudio ? '' : ' _(unavailable — silent video)_'}\n` +
+      `3. *Sound Sticker + Ganti Audio* — replace sound with your own audio\n` +
+      `4. *Sound Sticker + Loop Audio Asli* — loop original audio to fit duration${params.hasOriginalAudio ? '' : ' _(unavailable)_'}\n` +
+      `5. *Sound Sticker + Mix Audio* — mix original audio with an extra audio${params.hasOriginalAudio ? '' : ' _(unavailable)_'}\n` +
       audioHint +
-      `\nReply *1*, *2*, or *3*.\n` +
-      `_Optional before choosing: potong 00:02-00:05 · crop fit/fill/center · kualitas small/balanced/high_\n` +
+      `\nReply *1*, *2*, *3*, *4*, or *5*.\n` +
+      `_Optional before choosing: potong 00:02-00:05 · crop auto/fit/fill/center/circular · kualitas small/balanced/high_\n` +
       `_Active: Crop ${params.cropMode} · Quality ${params.qualityPreset} · Max ${params.maxDuration}s · Valid ${params.ttlMinutes} min._\n` +
       `Type *batal* to cancel.`
     : isFormal
       ? `🎬 *VIDEO BERHASIL DITERIMA!*\n\n` +
-        `Pilih jenis stiker yang diinginkan:\n\n` +
+        `Pilih mode stiker yang diinginkan:\n\n` +
         `1. *Animated Sticker* — stiker animasi tanpa suara\n` +
         `2. *Sound Sticker* — menggunakan suara asli video${params.hasOriginalAudio ? '' : ' _(tidak tersedia — tanpa suara)_'}\n` +
-        `3. *Sound Sticker + Audio Baru* — ganti suara dengan audio yang Anda kirim\n` +
+        `3. *Sound Sticker + Ganti Audio* — ganti suara dengan audio yang Anda kirim\n` +
+        `4. *Sound Sticker + Loop Audio Asli* — ulangi audio asli hingga durasi penuh${params.hasOriginalAudio ? '' : ' _(tidak tersedia)_'}\n` +
+        `5. *Sound Sticker + Mix Audio* — gabungkan suara asli dengan audio tambahan${params.hasOriginalAudio ? '' : ' _(tidak tersedia)_'}\n` +
         audioHint +
-        `\nBalas angka *1*, *2*, atau *3*.\n` +
-        `_Opsional sebelum memilih: potong 00:02-00:05 · crop fit/fill/center · kualitas small/balanced/high_\n` +
+        `\nBalas angka *1* sampai *5*.\n` +
+        `_Opsional sebelum memilih: potong 00:02-00:05 · crop auto/fit/fill/center/circular · kualitas small/balanced/high_\n` +
         `_Setelan aktif: Crop ${params.cropMode} · Kualitas ${params.qualityPreset} · Maks ${params.maxDuration}s · Berlaku ${params.ttlMinutes} menit._\n` +
         `Ketik *batal* untuk membatalkan.`
       : `🎬 *VIDEO BERHASIL DITERIMA!*\n\n` +
         `Mau aku bikinin jadi stiker yang mana?\n\n` +
         `1. *Animated Sticker* — stiker gerak tanpa suara\n` +
         `2. *Sound Sticker* — pakai suara asli videonya${params.hasOriginalAudio ? '' : ' _(nggak ada suara asli)_'}\n` +
-        `3. *Sound Sticker + Audio Baru* — ganti suaranya pakai audio dari kamu\n` +
+        `3. *Sound Sticker + Ganti Audio* — ganti suaranya pakai audio dari kamu\n` +
+        `4. *Sound Sticker + Loop Audio Asli* — ulangi suara asli biar penuh durasinya${params.hasOriginalAudio ? '' : ' _(nggak ada suara asli)_'}\n` +
+        `5. *Sound Sticker + Mix Audio* — gabungin suara asli + audio tambahan dari kamu${params.hasOriginalAudio ? '' : ' _(nggak ada suara asli)_'}\n` +
         audioHint +
-        `\nBalas angka *1*, *2*, atau *3* aja.\n` +
-        `_Opsional sebelum milih: potong 00:02-00:05 · crop fit/fill/center · kualitas small/balanced/high_\n` +
+        `\nBalas angka *1*, *2*, *3*, *4*, atau *5* aja.\n` +
+        `_Opsional sebelum milih: potong 00:02-00:05 · crop auto/fit/fill/center/circular · kualitas small/balanced/high_\n` +
         `_Setelan aktif: Crop ${params.cropMode} · Kualitas ${params.qualityPreset} · Maks ${params.maxDuration}s · Berlaku ${params.ttlMinutes} menit._\n` +
         `Kalau mau batal, ketik *batal*.`;
 
@@ -141,39 +152,185 @@ export function formatImageChoicePrompt(params: {
   ttlMinutes: number;
   cropMode: string;
   qualityPreset: string;
+  inStudioMode?: boolean;
 }): string {
   const { isEn, isFormal, emojiLevel } = resolveTone(params.cfg);
+  if (params.inStudioMode) {
+    const studioBody = isEn
+      ? `🖼️ *GAMBAR BERHASIL DITERIMA!*\n\n` +
+        `Photo received! Make a regular sticker or add sound too?\n\n` +
+        `1. *Stiker biasa*\n` +
+        `2. *Stiker + Sound*\n` +
+        `3. *Batal*\n\n` +
+        `_Settings: Crop ${params.cropMode} · Quality ${params.qualityPreset} · Valid ${params.ttlMinutes} min._`
+      : `🖼️ *GAMBAR BERHASIL DITERIMA!*\n\n` +
+        `Fotonya masuk! Mau dijadikan stiker biasa atau ditambahkan sound juga?\n\n` +
+        `1. *Stiker biasa*\n` +
+        `2. *Stiker + Sound*\n` +
+        `3. *Batal*\n\n` +
+        `_Setelan aktif: Crop ${params.cropMode} · Kualitas ${params.qualityPreset} · berlaku ${params.ttlMinutes} menit._`;
+    return applyEmojiPolicy(studioBody, emojiLevel);
+  }
+
   const body = isEn
     ? `🖼️ *GAMBAR BERHASIL DITERIMA!*\n\n` +
-      `Pick your output:\n\n` +
-      `1. *Static Sticker* — standard WhatsApp sticker\n` +
-      `2. *Sound Sticker* — add an audio file or voice note\n\n` +
-      `Reply *1* or *2* (or *batal* to cancel).\n` +
+      `Photo received! Make a regular sticker or add sound too?\n\n` +
+      `1. *Stiker biasa* — standard WhatsApp sticker\n` +
+      `2. *Stiker + Sound* — send an audio or voice note right away\n` +
+      `3. *Image + Sound Studio* — choose source (audio/video/link) & edit sound\n` +
+      `4. *Batal*\n\n` +
+      `Reply *1*, *2*, *3*, or *4*.\n` +
       `_Settings: Crop ${params.cropMode} · Quality ${params.qualityPreset} · Valid ${params.ttlMinutes} min._`
     : isFormal
       ? `🖼️ *GAMBAR BERHASIL DITERIMA!*\n\n` +
-        `Pilih jenis stiker yang diinginkan:\n\n` +
-        `1. *Static Sticker* — stiker WhatsApp standar\n` +
-        `2. *Sound Sticker* — tambahkan file audio atau voice note\n\n` +
-        `Balas angka *1* atau *2*, atau ketik *batal* untuk membatalkan.\n` +
+        `Fotonya masuk! Mau dijadikan stiker biasa atau ditambahkan sound juga?\n\n` +
+        `1. *Stiker biasa* — stiker WhatsApp standar\n` +
+        `2. *Stiker + Sound* — kirim langsung file audio atau voice note\n` +
+        `3. *Image + Sound Studio* — pilih sumber audio/video/link & editor suara lengkap\n` +
+        `4. *Batal*\n\n` +
+        `Balas angka *1* sampai *4*.\n` +
         `_Setelan: ${params.cropMode} / ${params.qualityPreset}, berlaku ${params.ttlMinutes} menit._`
       : `🖼️ *GAMBAR BERHASIL DITERIMA!*\n\n` +
-        `Mau dijadiin apa nih?\n\n` +
-        `1. *Static Sticker* — stiker WhatsApp biasa\n` +
-        `2. *Sound Sticker* — stiker gambar plus suara / voice note\n\n` +
-        `Balas angka *1* atau *2* ya (atau ketik *batal* kalau nggak jadi).\n` +
+        `Fotonya masuk! Mau dijadikan stiker biasa atau ditambahkan sound juga?\n\n` +
+        `1. *Stiker biasa* — stiker WhatsApp biasa\n` +
+        `2. *Stiker + Sound* — langsung kirim file audio / voice note\n` +
+        `3. *Image + Sound Studio* — pilih sumber (audio/video/link) & edit suaranya dulu\n` +
+        `4. *Batal*\n\n` +
+        `Balas angka *1*, *2*, *3*, atau *4* ya.\n` +
         `_Setelan aktif: ${params.cropMode} / ${params.qualityPreset} · berlaku ${params.ttlMinutes} menit._`;
 
   return applyEmojiPolicy(body, emojiLevel);
 }
 
-export function formatAwaitingAudioPrompt(cfg: BotConfig, mode: 'replace' | 'image', ttlMinutes: number): string {
+export function formatStudioEntryPrompt(cfg: BotConfig): string {
+  const { isEn, emojiLevel } = resolveTone(cfg);
+  if (isEn) {
+    return applyEmojiPolicy(
+      `🎨 *IMAGE + SOUND STUDIO*\n\nSend the photo/image you want to turn into a sticker, and I'll guide you step by step!`,
+      emojiLevel
+    );
+  }
+  return applyEmojiPolicy(
+    `🎨 *IMAGE + SOUND STUDIO*\n\nKirim foto atau gambar yang mau dijadikan stiker sekarang ya, nanti aku pandu langkah demi langkah!`,
+    emojiLevel
+  );
+}
+
+export function formatStudioSourcePrompt(
+  cfg: BotConfig,
+  favorites: SoundFavoriteRecord[],
+  ttlMinutes: number
+): string {
+  const { isEn, emojiLevel } = resolveTone(cfg);
+  const favLines =
+    favorites.length > 0
+      ? `\n\n*Sound Favorite Tersimpan:*\n` +
+        favorites.slice(0, 5).map((f, i) => `• *fav ${i + 1}* — ${f.name} (${f.durationSeconds.toFixed(1)}s)`).join('\n')
+      : '';
+
+  if (isEn) {
+    return applyEmojiPolicy(
+      `🎵 *STUDIO — PILIH SUMBER SOUND*\n\nWhere would you like to get the sound from?\n\n` +
+        `1. Audio file\n` +
+        `2. Voice note\n` +
+        `3. Video (auto-extract audio)\n` +
+        `4. TikTok link\n` +
+        `5. Instagram link\n` +
+        `6. YouTube link\n` +
+        `7. Other media link\n` +
+        `8. Batal\n\n` +
+        `Reply *1-8* or send the audio, video, or link directly!${favLines}\n_Valid ${ttlMinutes} min._`,
+      emojiLevel
+    );
+  }
+
+  return applyEmojiPolicy(
+    `🎵 *STUDIO — PILIH SUMBER SOUND*\n\nSound-nya mau ambil dari mana?\n\n` +
+      `1. File audio\n` +
+      `2. Voice note\n` +
+      `3. Video\n` +
+      `4. Link TikTok\n` +
+      `5. Link Instagram\n` +
+      `6. Link YouTube\n` +
+      `7. Link media lainnya\n` +
+      `8. Batal\n\n` +
+      `Balas *1-8* atau langsung kirim file audio, video, atau link-nya ke sini ya!${favLines}\n_Berlaku ${ttlMinutes} menit._`,
+    emojiLevel
+  );
+}
+
+export function formatAudioEditMenu(
+  cfg: BotConfig,
+  edit: AudioEditSettings,
+  cropMode: string,
+  qualityPreset: string,
+  audioDurationSeconds?: number | null
+): string {
+  const { emojiLevel } = resolveTone(cfg);
+  const trimText =
+    edit.trimStart != null && edit.trimEnd != null ? `${edit.trimStart}s - ${edit.trimEnd}s` : 'Penuh (tanpa potong)';
+  const durText = audioDurationSeconds ? ` (~${audioDurationSeconds.toFixed(1)}s)` : '';
+
+  const text =
+    `🎛️ *SMART AUDIO EDITOR${durText}*\n\n` +
+    `• Trim: *${trimText}*\n` +
+    `• Volume: *${edit.volumePercent}%*\n` +
+    `• Loop audio: *${edit.loopToFit ? 'ON' : 'OFF'}*\n` +
+    `• Normalize: *${edit.normalize ? 'ON' : 'OFF'}*\n` +
+    `• Fade In / Out: *${edit.fadeInSeconds}s / ${edit.fadeOutSeconds}s*\n` +
+    `• Frame & Kualitas: *${cropMode}* · *${qualityPreset}*\n\n` +
+    `*Perintah edit cepat:*\n` +
+    `• *audioedit trim 00:01-00:05* — potong durasi audio\n` +
+    `• *audioedit volume 150* — atur volume (20-300%)\n` +
+    `• *audioedit loop on/off* — ulangi suara pendek\n` +
+    `• *audioedit normalize on/off* — ratakan suara\n` +
+    `• *audioedit fade 0.5 0.5* — fade in & fade out\n` +
+    `• *audioedit reset* — reset setelan audio\n` +
+    `• *crop <auto|fit|fill|center|circular>* · *kualitas <small|balanced|high>*\n\n` +
+    `Ketik *preview* untuk lihat ringkasan & pratinjau, atau ketik *lanjut* untuk langsung membuat stiker!`;
+  return applyEmojiPolicy(text, emojiLevel);
+}
+
+export function formatStudioPreviewSummary(
+  cfg: BotConfig,
+  session: MediaSessionRecord,
+  favoritesCount: number
+): string {
+  const { emojiLevel } = resolveTone(cfg);
+  const edit = session.audioEditSettings;
+  const trimLabel =
+    edit.trimStart != null && edit.trimEnd != null ? `${edit.trimStart}s-${edit.trimEnd}s` : 'Penuh';
+  const text =
+    `🧩 *STUDIO PREVIEW & KONFIRMASI*\n\n` +
+    `• Sesi: *${session.sessionId}*\n` +
+    `• Mode: *Image + Sound Studio (Native Single Message)*\n` +
+    `• Sumber Audio: *${session.audioSource}* · ${session.durationSeconds ? `${session.durationSeconds.toFixed(1)}s` : 'siap'}\n` +
+    `• Trim: ${trimLabel} · Volume: ${edit.volumePercent}% · Loop: ${edit.loopToFit ? 'ON' : 'OFF'}\n` +
+    `• Normalize: ${edit.normalize ? 'ON' : 'OFF'} · Fade: ${edit.fadeInSeconds}s/${edit.fadeOutSeconds}s\n` +
+    `• Frame: *${session.cropMode}* · Kualitas: *${session.qualityPreset}*\n` +
+    `• Sound Favorite tersimpan: ${favoritesCount}\n\n` +
+    `Pilih langkah selanjutnya:\n` +
+    `1. *Lanjutkan* (atau ketik *lanjut*)\n` +
+    `2. *Ubah audio*\n` +
+    `3. *Ubah gambar*\n` +
+    `4. *Batalkan* (atau ketik *batal*)\n\n` +
+    `_Tips: ketik *audioedit* untuk edit ulang suara, atau *soundfav <nama>* untuk simpan sound ini._`;
+  return applyEmojiPolicy(text, emojiLevel);
+}
+
+export function formatAwaitingAudioPrompt(
+  cfg: BotConfig,
+  mode: 'replace' | 'image' | 'mix',
+  ttlMinutes: number
+): string {
   const { isEn, isFormal, emojiLevel } = resolveTone(cfg);
   if (isEn) {
     return applyEmojiPolicy(
       mode === 'replace'
         ? `🎵 Got it! Send the audio or voice note to replace the video sound. (Valid ${ttlMinutes} min, type *batal* to cancel.)`
-        : `🎵 Got it! Send the audio or voice note to pair with this image. (Valid ${ttlMinutes} min, type *batal* to cancel.)`,
+        : mode === 'mix'
+          ? `🎵 Got it! Send the extra audio or voice note to mix with the original video sound. (Valid ${ttlMinutes} min, type *batal* to cancel.)`
+          : `🎵 Got it! Send the audio or voice note to pair with this image. (Valid ${ttlMinutes} min, type *batal* to cancel.)`,
       emojiLevel
     );
   }
@@ -181,15 +338,83 @@ export function formatAwaitingAudioPrompt(cfg: BotConfig, mode: 'replace' | 'ima
     return applyEmojiPolicy(
       mode === 'replace'
         ? `🎵 Silakan kirimkan file audio atau voice note untuk mengganti suara video ini. (Sesi berlaku ${ttlMinutes} menit, ketik *batal* untuk membatalkan.)`
-        : `🎵 Silakan kirimkan file audio atau voice note untuk digabungkan dengan gambar ini. (Sesi berlaku ${ttlMinutes} menit, ketik *batal* untuk membatalkan.)`,
+        : mode === 'mix'
+          ? `🎵 Silakan kirimkan file audio atau voice note untuk digabungkan (mix) dengan suara asli video ini. (Sesi berlaku ${ttlMinutes} menit, ketik *batal* untuk membatalkan.)`
+          : `🎵 Silakan kirimkan file audio atau voice note untuk digabungkan dengan gambar ini. (Sesi berlaku ${ttlMinutes} menit, ketik *batal* untuk membatalkan.)`,
       emojiLevel
     );
   }
   return applyEmojiPolicy(
     mode === 'replace'
-      ? `🎵 Sip! Sekarang kirim aja audio atau voice note pengganti suara videonya. Bisa langsung kirim atau reply pesan ini. (Berlaku ${ttlMinutes} menit, ketik *batal* kalau nggak jadi.)`
-      : `🎵 Sip! Sekarang kirim aja audio atau voice note yang mau dipasang ke gambarnya. Bisa langsung kirim atau reply pesan ini. (Berlaku ${ttlMinutes} menit, ketik *batal* kalau nggak jadi.)`,
+      ? `🎵 Sip! Sekarang kirim aja audio atau voice note pengganti suara videonya. Bisa langsung kirim, kirim video/link, atau reply pesan ini. (Berlaku ${ttlMinutes} menit, ketik *batal* kalau nggak jadi.)`
+      : mode === 'mix'
+        ? `🎵 Sip! Kirim audio atau voice note tambahan buat di-mix sama suara asli videonya ya. (Berlaku ${ttlMinutes} menit, ketik *batal* kalau nggak jadi.)`
+        : `🎵 Sip! Sekarang kirim aja audio, voice note, video, atau link media yang suaranya mau dipasang ke gambarnya. (Berlaku ${ttlMinutes} menit, ketik *batal* kalau nggak jadi.)`,
     emojiLevel
+  );
+}
+
+export function formatMainMenuBox(cfg: BotConfig, version: string): string {
+  if (cfg.language === 'en') {
+    return (
+      `╭━━━ ${cfg.botName.toUpperCase()} v${version} ━━━╮\n` +
+      `│\n` +
+      `│ STICKER MAKER\n` +
+      `│ • Send Video / Image / Link\n` +
+      `│ • studio — Image + Sound Studio\n` +
+      `│ • batch — Batch multiple images\n` +
+      `│\n` +
+      `│ AUDIO STUDIO\n` +
+      `│ • audioedit — Trim, volume, loop, fade\n` +
+      `│ • potong 00:02-00:05 — Trim clip\n` +
+      `│\n` +
+      `│ SOUND FAVORITE\n` +
+      `│ • soundfav <name> — Save active audio\n` +
+      `│ • soundlist — List saved favorites\n` +
+      `│ • sounddelete <name> — Delete favorite\n` +
+      `│\n` +
+      `│ SETTINGS\n` +
+      `│ • crop <auto|fit|fill|center|circular>\n` +
+      `│ • kualitas <small|balanced|high>\n` +
+      `│ • startinfo / stopinfo — Broadcast pref\n` +
+      `│\n` +
+      `│ PROCESS & SYSTEM\n` +
+      `│ • progress · preview · lanjut · reset\n` +
+      `│ • riwayat · ulangi · batal\n` +
+      `│ • status · health · bug · !admin\n` +
+      `╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯\n\n` +
+      `_${cfg.footer}_`
+    );
+  }
+
+  return (
+    `╭━━━ ${cfg.botName.toUpperCase()} v${version} ━━━╮\n` +
+    `│\n` +
+    `│ STICKER MAKER\n` +
+    `│ • Kirim Video / Gambar / Link\n` +
+    `│ • studio — Image + Sound Studio\n` +
+    `│ • batch — Mode banyak gambar sekaligus\n` +
+    `│\n` +
+    `│ AUDIO STUDIO\n` +
+    `│ • audioedit — Trim, volume, loop, fade\n` +
+    `│ • potong 00:02-00:05 — Potong durasi\n` +
+    `│\n` +
+    `│ SOUND FAVORITE\n` +
+    `│ • soundfav <nama> — Simpan suara favorit\n` +
+    `│ • soundlist — Daftar suara tersimpan\n` +
+    `│ • sounddelete <nama> — Hapus favorit\n` +
+    `│\n` +
+    `│ SETTINGS\n` +
+    `│ • crop <auto|fit|fill|center|circular>\n` +
+    `│ • kualitas <small|balanced|high>\n` +
+    `│ • startinfo / stopinfo — Info update bot\n` +
+    `│\n` +
+    `│ PROCESS & SYSTEM\n` +
+    `│ • progress · preview · lanjut · reset\n` +
+    `│ • riwayat · ulangi · batal\n` +
+    `│ • status · health · bug · !admin\n` +
+    `╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯\n\n` +
+    `_${cfg.footer}_`
   );
 }
 
@@ -295,3 +520,4 @@ export function formatSeriousErrorReply(cfg: BotConfig, detail: string, allowRet
   }
   return `Maaf, proses belum berhasil: ${detail}${suffix}`;
 }
+

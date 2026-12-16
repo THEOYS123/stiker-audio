@@ -154,8 +154,12 @@ function initializeSchema(db: Database.Database): void {
       has_original_audio INTEGER NOT NULL DEFAULT 0,
       trim_start REAL,
       trim_end REAL,
-      crop_mode TEXT NOT NULL DEFAULT 'FIT',
+      crop_mode TEXT NOT NULL DEFAULT 'AUTO',
       quality_preset TEXT NOT NULL DEFAULT 'BALANCED',
+      studio_step TEXT,
+      audio_edit_settings_json TEXT,
+      video_audio_behavior TEXT,
+      batch_items_json TEXT,
       job_id TEXT,
       media_size INTEGER,
       duration_seconds REAL,
@@ -206,10 +210,27 @@ function initializeSchema(db: Database.Database): void {
       user_id TEXT PRIMARY KEY,
       preferred_quality TEXT NOT NULL DEFAULT 'BALANCED',
       preferred_crop TEXT NOT NULL DEFAULT 'FIT',
+      default_sticker_mode TEXT NOT NULL DEFAULT 'ask',
+      default_audio_mode TEXT NOT NULL DEFAULT 'original',
+      default_volume_percent INTEGER NOT NULL DEFAULT 100,
+      default_normalize INTEGER NOT NULL DEFAULT 0,
+      default_loop_audio INTEGER NOT NULL DEFAULT 0,
       announcement_opt_in INTEGER NOT NULL DEFAULT 1,
       updated_at TEXT NOT NULL,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
+
+    CREATE TABLE IF NOT EXISTS sound_favorites (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      file_path TEXT NOT NULL,
+      duration_seconds REAL NOT NULL DEFAULT 0,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_sound_favorites_user ON sound_favorites(user_id, created_at);
 
     CREATE TABLE IF NOT EXISTS native_engine_telemetry (
       id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -442,16 +463,33 @@ function initializeSchema(db: Database.Database): void {
   ensureColumn(db, 'sticker_jobs', 'media_hash', 'TEXT');
   ensureColumn(db, 'media_sessions', 'media_hash', 'TEXT');
 
+  // v1.2.8 Studio, Audio Edit, Batch & Favorite columns (safe idempotent migrations)
+  ensureColumn(db, 'media_sessions', 'studio_step', 'TEXT');
+  ensureColumn(db, 'media_sessions', 'audio_edit_settings_json', 'TEXT');
+  ensureColumn(db, 'media_sessions', 'video_audio_behavior', 'TEXT');
+  ensureColumn(db, 'media_sessions', 'batch_items_json', 'TEXT');
+
+  ensureColumn(db, 'bot_config', 'studio_enabled', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn(db, 'bot_config', 'default_audio_volume', 'INTEGER NOT NULL DEFAULT 100');
+  ensureColumn(db, 'bot_config', 'default_audio_normalize', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'bot_config', 'default_audio_loop', 'INTEGER NOT NULL DEFAULT 0');
+
+  ensureColumn(db, 'sticker_user_settings', 'default_sticker_mode', "TEXT NOT NULL DEFAULT 'ask'");
+  ensureColumn(db, 'sticker_user_settings', 'default_audio_mode', "TEXT NOT NULL DEFAULT 'original'");
+  ensureColumn(db, 'sticker_user_settings', 'default_volume_percent', 'INTEGER NOT NULL DEFAULT 100');
+  ensureColumn(db, 'sticker_user_settings', 'default_normalize', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'sticker_user_settings', 'default_loop_audio', 'INTEGER NOT NULL DEFAULT 0');
+
   // Ensure singleton telemetry & update state rows exist
   db.prepare(`INSERT OR IGNORE INTO native_engine_telemetry (id) VALUES (1)`).run();
   db.prepare(
     `INSERT OR IGNORE INTO system_update_state (id, current_baileys_version, update_status, compatibility_status) VALUES (1, '7.0.0', 'IDLE', 'UNKNOWN')`
   ).run();
   db.prepare(
-    `UPDATE bot_config SET footer = 'STICKER SOUND BOT v1.2.5 · Ketik menu untuk bantuan' WHERE id = 1 AND footer = 'STICKER SOUND BOT v1.2.0 · Ketik menu untuk bantuan'`
+    `UPDATE bot_config SET footer = 'STICKER SOUND BOT v1.2.8 · Ketik menu untuk bantuan' WHERE id = 1 AND (footer = 'STICKER SOUND BOT v1.2.0 · Ketik menu untuk bantuan' OR footer = 'STICKER SOUND BOT v1.2.5 · Ketik menu untuk bantuan')`
   ).run();
   db.prepare(
-    `UPDATE bot_config SET description = 'Bot WhatsApp v1.2.5 untuk pembuatan stiker statis, animated sticker, audio replacement, dan native sound sticker.' WHERE id = 1 AND description LIKE 'Bot WhatsApp profesional v1.2.0%'`
+    `UPDATE bot_config SET description = 'Ultimate Sound Sticker Studio v1.2.8 — stiker statis, animated sticker, Image + Sound Studio, Smart Audio Editor, multi-platform URL, dan native sound sticker.' WHERE id = 1 AND (description LIKE 'Bot WhatsApp profesional v1.2.0%' OR description LIKE 'Bot WhatsApp v1.2.5%')`
   ).run();
 }
 

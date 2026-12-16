@@ -57,6 +57,25 @@ function countTempFiles(): number {
   }
 }
 
+export function getDirSizeBytes(dirPath: string): number {
+  try {
+    if (!fs.existsSync(dirPath)) return 0;
+    let total = 0;
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        total += getDirSizeBytes(full);
+      } else if (entry.isFile()) {
+        total += fs.statSync(full).size;
+      }
+    }
+    return total;
+  } catch {
+    return 0;
+  }
+}
+
 function getDiskSpaceMb(): { freeMb: number | null; totalMb: number | null } {
   try {
     fs.mkdirSync(appConfig.dataDir, { recursive: true });

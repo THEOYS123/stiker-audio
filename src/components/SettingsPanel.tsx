@@ -48,7 +48,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ token, onConfigUpd
     try {
       const res = await api.updateConfig(token, config);
       setConfig(res.config);
-      setNotice('Konfigurasi bot v1.2.5, gaya percakapan, kebijakan Baileys, dan welcome message disimpan.');
+      setNotice('Konfigurasi bot v1.2.8, Studio & Audio Editor, kebijakan Baileys, dan welcome message disimpan.');
       await onConfigUpdated();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menyimpan konfigurasi.');
@@ -370,9 +370,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ token, onConfigUpd
                 onChange={(e) => setConfig({ ...config, defaultCropMode: e.target.value as CropMode })}
                 className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs text-white"
               >
+                <option value="AUTO">AUTO (Pintar)</option>
                 <option value="FIT">FIT (Utuh + Transparan)</option>
                 <option value="FILL">FILL (Penuh 512×512)</option>
                 <option value="CENTER">CENTER (Potong Tengah)</option>
+                <option value="CIRCULAR">CIRCULAR (Bulat Transparan)</option>
               </select>
             </div>
 
@@ -391,6 +393,73 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ token, onConfigUpd
                 <option value="HIGH">HIGH (Tajam)</option>
               </select>
             </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+            <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg bg-[#070B14] border border-slate-800 cursor-pointer">
+              <div>
+                <div className="text-xs font-medium text-white">Image + Sound Studio</div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  Aktifkan wizard multi-sumber & audio editor untuk foto.
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={config.studioEnabled}
+                onChange={(e) => setConfig({ ...config, studioEnabled: e.target.checked })}
+                className="w-4 h-4 rounded border-slate-600 text-emerald-500 shrink-0"
+              />
+            </label>
+
+            <div>
+              <label htmlFor="cfg-def-vol" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Default Volume Audio (20–300%)
+              </label>
+              <input
+                id="cfg-def-vol"
+                type="number"
+                min={20}
+                max={300}
+                value={config.defaultAudioVolume}
+                onChange={(e) =>
+                  setConfig({
+                    ...config,
+                    defaultAudioVolume: Math.min(300, Math.max(20, Number(e.target.value) || 100)),
+                  })
+                }
+                className="w-full px-3 py-2 bg-[#070B14] border border-slate-700/80 rounded-lg text-xs font-mono text-white"
+              />
+            </div>
+
+            <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg bg-[#070B14] border border-slate-800 cursor-pointer">
+              <div>
+                <div className="text-xs font-medium text-white">Default Normalize Audio</div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  Ratakan kekerasan suara otomatis (dynaudnorm).
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={config.defaultAudioNormalize}
+                onChange={(e) => setConfig({ ...config, defaultAudioNormalize: e.target.checked })}
+                className="w-4 h-4 rounded border-slate-600 text-emerald-500 shrink-0"
+              />
+            </label>
+
+            <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg bg-[#070B14] border border-slate-800 cursor-pointer">
+              <div>
+                <div className="text-xs font-medium text-white">Default Loop Audio Pendek</div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  Ulangi suara singkat di Studio secara default.
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={config.defaultAudioLoop}
+                onChange={(e) => setConfig({ ...config, defaultAudioLoop: e.target.checked })}
+                className="w-4 h-4 rounded border-slate-600 text-emerald-500 shrink-0"
+              />
+            </label>
           </div>
         </div>
 

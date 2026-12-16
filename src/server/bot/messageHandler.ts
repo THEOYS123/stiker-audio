@@ -14,6 +14,9 @@ import {
 import { appConfig } from '../config';
 import { logger, sanitizeErrorMessage } from '../logger';
 import {
+  extractAudioFromVideo,
+  generateAudioPreviewOpus,
+  generateImageStickerPreview,
   imageToWebpSticker,
   probeMediaStream,
   saveStickerPreview,
@@ -34,7 +37,9 @@ import {
   countTotalQueuedOrActiveJobs,
   createStickerJob,
   getRetryableFailedJobForUser,
+  getSoundFavoriteByIdentifier,
   getStickerUserSettings,
+  listSoundFavorites,
   markWelcomeSent,
   updateJobStageStatus,
   upsertUserInteraction,
@@ -44,11 +49,14 @@ import { processAndSendSoundSticker } from '../../services/soundSticker/soundSti
 import type { BotConfig, MediaSessionRecord, SessionSelectedMode, UserRecord } from '../../shared/types';
 import { resolveSenderIdentity, type SenderIdentity } from './senderIdentity';
 import {
+  formatAudioEditMenu,
   formatAwaitingAudioPrompt,
   formatBotIdentityReply,
   formatImageChoicePrompt,
   formatProcessingText,
   formatSeriousErrorReply,
+  formatStudioPreviewSummary,
+  formatStudioSourcePrompt,
   formatVideoChoicePrompt,
   formatWelcomeNoticeSuffix,
   isBotIdentityQuestion,
@@ -130,12 +138,11 @@ async function updateProgressMsg(
   }
 }
 
-function parseChoiceNumber(rawText: string): 1 | 2 | 3 | null {
+function parseChoiceNumber(rawText: string): 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | null {
   const clean = rawText.trim().toLowerCase();
-  if (/^(?:pilihan\s*)?1[.)]?$/.test(clean)) return 1;
-  if (/^(?:pilihan\s*)?2[.)]?$/.test(clean)) return 2;
-  if (/^(?:pilihan\s*)?3[.)]?$/.test(clean)) return 3;
-  return null;
+  const match = clean.match(/^(?:pilihan\s*)?([1-8])[.)]?$/);
+  if (!match) return null;
+  return Number.parseInt(match[1], 10) as 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
 }
 
 function formatVideoChoiceMenu(params: {
@@ -154,8 +161,13 @@ function formatImageChoiceMenu(params: {
   ttlMinutes: number;
   cropMode: string;
   qualityPreset: string;
+  inStudioMode?: boolean;
 }): string {
   return formatImageChoicePrompt(params);
+}
+
+function isStudioAudioState(state: MediaSessionRecord['sessionState']): boolean {
+  return state === 'STUDIO_SOURCE_CHOICE' || state === 'STUDIO_AWAITING_MEDIA';
 }
 
 function checkRateAndConcurrencyLimits(userId: string): { ok: true } | { ok: false; message: string } {
@@ -203,6 +215,236 @@ function copyFileToRetryStore(sourcePath: string | null | undefined, prefix: str
   } catch {
     return null;
   }
+}
+
+async function attachAudioToAwaitingSession(params: {
+  sock: WASocket;
+  msg: WAMessage;
+  chatJid: string;
+  session: MediaSessionRecord;
+  tempAudioPath: string;
+  audioSource: MediaSessionRecord['audioSource'];
+  durationSeconds?: number | null;
+}): Promise<void> {
+  const { sock, msg, chatJid, session, tempAudioPath, audioSource, durationSeconds } = params;
+  const cfg = getBotConfig();
+
+  if (isStudioAudioState(session.sessionState)) {
+    const prompt = await sendStatusMsg(
+      sock,
+      chatJid,
+      formatAudioEditMenu(
+        cfg,
+        session.audioEditSettings,
+        session.cropMode,
+        session.qualityPreset,
+        durationSeconds ?? session.durationSeconds
+      ),
+      msg
+    );
+    sessionManager.updateMediaSession(session.sessionId, {
+      audioPath: tempAudioPath,
+      audioSource,
+      durationSeconds: durationSeconds ?? session.durationSeconds,
+      sessionState: 'STUDIO_AUDIO_EDIT',
+      studioStep: 'AUDIO_EDIT',
+      promptMessageId: prompt?.key?.id || session.promptMessageId,
+      refreshTtl: true,
+    });
+    return;
+  }
+
+  const nextAudioSource =
+    session.selectedMode === 'sound_sticker_mix'
+      ? 'mix'
+      : session.replacementEnabled
+        ? 'replacement'
+        : audioSource;
+
+  sessionManager.updateMediaSession(session.sessionId, {
+    audioPath: tempAudioPath,
+    audioSource: nextAudioSource,
+    sessionState: 'QUEUED',
+  });
+
+  await executeMediaSessionJob({
+    sock,
+    msg,
+    chatJid,
+    sessionId: session.sessionId,
+  });
+}
+
+export async function runStudioPreview(params: {
+  sock: WASocket;
+  msg: WAMessage;
+  chatJid: string;
+  senderJid: string;
+  user: UserRecord;
+  session: MediaSessionRecord;
+}): Promise<boolean> {
+  const { sock, msg, chatJid, user, session } = params;
+  const cfg = getBotConfig();
+
+  if (!session.mediaPath || !fs.existsSync(session.mediaPath)) {
+    await sendStatusMsg(sock, chatJid, 'ℹ️ Gambar Studio belum tersedia. Kirim fotonya dulu ya.', msg);
+    return false;
+  }
+  if (!session.audioPath || !fs.existsSync(session.audioPath)) {
+    await sendStatusMsg(sock, chatJid, 'ℹ️ Audio Studio belum siap. Kirim file audio, voice note, video, atau link dulu.', msg);
+    return false;
+  }
+
+  try {
+    const mediaBuffer = fs.readFileSync(session.mediaPath);
+    const audioBuffer = fs.readFileSync(session.audioPath);
+    const [imgPreview, audioPreview] = await Promise.all([
+      generateImageStickerPreview(mediaBuffer, session.cropMode),
+      generateAudioPreviewOpus(audioBuffer, session.audioEditSettings, cfg.maxStickerDuration),
+    ]);
+
+    const favCount = listSoundFavorites(user.id).length;
+    const summaryText = formatStudioPreviewSummary(cfg, session, favCount);
+    const summaryMsg = await sendStatusMsg(sock, chatJid, summaryText, msg);
+
+    await sock.sendMessage(chatJid, { sticker: imgPreview.webpBuffer }, { quoted: msg });
+    await sock.sendMessage(
+      chatJid,
+      { audio: audioPreview.opusBuffer, mimetype: 'audio/ogg; codecs=opus', ptt: false },
+      { quoted: msg }
+    );
+
+    sessionManager.updateMediaSession(session.sessionId, {
+      sessionState: 'STUDIO_PREVIEW',
+      studioStep: 'PREVIEW',
+      durationSeconds: audioPreview.durationSeconds,
+      promptMessageId: summaryMsg?.key?.id || session.promptMessageId,
+      refreshTtl: true,
+    });
+    return true;
+  } catch (err) {
+    await sendStatusMsg(
+      sock,
+      chatJid,
+      `❌ Gagal membuat preview Studio: ${sanitizeErrorMessage(err)}`,
+      msg
+    );
+    return false;
+  }
+}
+
+export async function runStudioExecute(params: {
+  sock: WASocket;
+  msg: WAMessage;
+  chatJid: string;
+  senderJid: string;
+  user: UserRecord;
+  session: MediaSessionRecord;
+}): Promise<boolean> {
+  const { sock, msg, chatJid, session } = params;
+  if (!session.mediaPath || !fs.existsSync(session.mediaPath) || !session.audioPath || !fs.existsSync(session.audioPath)) {
+    await sendStatusMsg(sock, chatJid, 'ℹ️ Gambar atau audio Studio tidak ditemukan / kedaluwarsa.', msg);
+    return false;
+  }
+
+  sessionManager.updateMediaSession(session.sessionId, {
+    selectedMode: 'sound_sticker_image',
+    sessionState: 'QUEUED',
+    studioStep: null,
+  });
+
+  return executeMediaSessionJob({ sock, msg, chatJid, sessionId: session.sessionId });
+}
+
+export async function runBatchExecute(params: {
+  sock: WASocket;
+  msg: WAMessage;
+  chatJid: string;
+  senderJid: string;
+  user: UserRecord;
+  session: MediaSessionRecord;
+}): Promise<boolean> {
+  const { sock, msg, chatJid, user, session } = params;
+  const cfg = getBotConfig();
+  const items = session.batchItems.filter((item) => item.mediaPath && fs.existsSync(item.mediaPath));
+
+  if (items.length === 0) {
+    await sendStatusMsg(sock, chatJid, 'ℹ️ Tidak ada file gambar valid di sesi batch ini.', msg);
+    return false;
+  }
+
+  await sendStatusMsg(
+    sock,
+    chatJid,
+    `📦 Memproses *${items.length}* stiker dalam antrean batch... Tunggu sebentar ya.`,
+    msg
+  );
+
+  sessionManager.updateMediaSession(session.sessionId, { sessionState: 'PROCESSING' });
+  let successCount = 0;
+
+  for (const item of items) {
+    const itemStart = Date.now();
+    const imgBuf = fs.readFileSync(item.mediaPath);
+    const job = createStickerJob({
+      sessionId: session.sessionId,
+      userId: user.id,
+      inputType: 'image',
+      sourceType: 'whatsapp_batch',
+      sourcePlatform: 'whatsapp',
+      outputType: 'static_sticker',
+      audioMode: 'none',
+      soundEnabled: false,
+      inputFileSize: imgBuf.length,
+      status: 'QUEUED',
+      cropMode: session.cropMode,
+      qualityPreset: session.qualityPreset,
+      mediaHash: computeBufferHash(imgBuf),
+    });
+
+    try {
+      await jobQueueService.enqueue(async () => {
+        updateJobStageStatus(job.jobId, 'PROCESSING');
+        const staticRes = await imageToWebpSticker(imgBuf, {
+          packName: cfg.botName,
+          cropMode: session.cropMode,
+          qualityPreset: session.qualityPreset,
+        });
+        updateJobStageStatus(job.jobId, 'SENDING');
+        await sock.sendMessage(chatJid, { sticker: staticRes.webpBuffer }, { quoted: msg });
+        const previewPath = saveStickerPreview(job.jobId, staticRes.webpBuffer);
+        completeStickerJob({
+          jobId: job.jobId,
+          status: 'SUCCESS',
+          outputType: 'static_sticker',
+          audioMode: 'none',
+          soundMode: 'none',
+          outputFileSize: staticRes.sizeBytes,
+          dimensions: '512x512',
+          processingTimeMs: Date.now() - itemStart,
+          previewPath,
+        });
+        successCount++;
+      });
+    } catch (err) {
+      completeStickerJob({
+        jobId: job.jobId,
+        status: 'FAILED',
+        processingTimeMs: Date.now() - itemStart,
+        errorCode: 'BATCH_ITEM_FAILED',
+        errorMessage: sanitizeErrorMessage(err),
+      });
+    }
+  }
+
+  sessionManager.updateMediaSession(session.sessionId, { sessionState: 'COMPLETED' });
+  await sendStatusMsg(
+    sock,
+    chatJid,
+    `✅ Batch selesai! *${successCount}/${items.length}* stiker berhasil dibuat dan dikirim.`,
+    msg
+  );
+  return successCount > 0;
 }
 
 export async function handleIncomingMessages(sock: WASocket, messages: WAMessage[]): Promise<void> {
@@ -282,6 +524,9 @@ export async function handleIncomingMessages(sock: WASocket, messages: WAMessage
           user,
           rawText,
           onRetryJob: retryLatestFailedJob,
+          onStudioPreview: runStudioPreview,
+          onStudioExecute: runStudioExecute,
+          onBatchExecute: runBatchExecute,
         });
         if (handled) continue;
 
@@ -372,7 +617,45 @@ export async function handleIncomingMessages(sock: WASocket, messages: WAMessage
         }
       }
 
-      // 3. Numeric Choice Reply for Persistent Media Confirmation Session (`1`, `2`, `3`)
+      // 2B. Select saved Sound Favorite via `fav <no/nama>` in active audio/studio session
+      if (!isBinaryMedia && rawText.length > 0) {
+        const favMatch = rawText.match(/^(?:fav|favorit)\s+(.+)$/i);
+        if (favMatch) {
+          const awaiting = sessionManager.findMatchingAudioSession({
+            userJid: senderJid,
+            chatJid,
+            quotedStanzaId: quotedId,
+          });
+          if (awaiting.match) {
+            const fav = getSoundFavoriteByIdentifier(user.id, favMatch[1].trim());
+            if (!fav || !fs.existsSync(fav.filePath)) {
+              await sendStatusMsg(
+                sock,
+                chatJid,
+                `ℹ️ Sound Favorite "${favMatch[1].trim()}" tidak ditemukan. Ketik *soundlist* untuk melihat daftar favoritmu.`,
+                msg
+              );
+              continue;
+            }
+            const tempFavAudio = resolveConfinedTempPath(
+              `sess_fav_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.ogg`
+            );
+            fs.copyFileSync(fav.filePath, tempFavAudio);
+            await attachAudioToAwaitingSession({
+              sock,
+              msg,
+              chatJid,
+              session: awaiting.match,
+              tempAudioPath: tempFavAudio,
+              audioSource: 'favorite',
+              durationSeconds: fav.durationSeconds,
+            });
+            continue;
+          }
+        }
+      }
+
+      // 3. Numeric Choice Reply for Persistent Media Confirmation & Studio Sessions (`1`..`8`)
       if (!isBinaryMedia && rawText.length > 0) {
         const choice = parseChoiceNumber(rawText);
         if (choice !== null) {
@@ -392,7 +675,7 @@ export async function handleIncomingMessages(sock: WASocket, messages: WAMessage
         }
       }
 
-      // 4. Incoming Audio (Matched against AWAITING_AUDIO session by originalMsgId, promptMsgId, or single active session)
+      // 4. Incoming Audio (Matched against AWAITING_AUDIO / STUDIO_SOURCE_CHOICE / STUDIO_AWAITING_MEDIA)
       if (contentType === 'audioMessage') {
         await handleIncomingAudio({
           sock,
@@ -405,7 +688,7 @@ export async function handleIncomingMessages(sock: WASocket, messages: WAMessage
         continue;
       }
 
-      // 5. URL Link (TikTok, Direct Media, or Honest Platform Check)
+      // 5. URL Link (Multi-platform provider or audio extraction for Studio/AWAITING_AUDIO)
       if (!isBinaryMedia && rawText.length > 0) {
         const urlCandidate = extractFirstUrl(rawText);
         if (urlCandidate) {
@@ -418,13 +701,14 @@ export async function handleIncomingMessages(sock: WASocket, messages: WAMessage
               senderJid,
               user,
               url: urlCandidate,
+              quotedId,
             });
             continue;
           }
         }
       }
 
-      // 6. Direct Video Input -> Validation + Media Confirmation
+      // 6. Direct Video Input -> Studio audio extraction OR Video 5-Mode Confirmation
       if (contentType === 'videoMessage') {
         await handleIncomingVideo({
           sock,
@@ -433,11 +717,12 @@ export async function handleIncomingMessages(sock: WASocket, messages: WAMessage
           senderJid,
           user,
           caption: rawText,
+          quotedId,
         });
         continue;
       }
 
-      // 7. Direct Image Input -> Validation + Media Confirmation
+      // 7. Direct Image Input -> Batch / Studio Image Replace / Media Confirmation
       if (contentType === 'imageMessage') {
         await handleIncomingImage({
           sock,
@@ -461,10 +746,134 @@ export async function handleUserChoiceSelection(params: {
   senderJid: string;
   user: UserRecord;
   session: MediaSessionRecord;
-  choice: 1 | 2 | 3;
+  choice: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
 }): Promise<void> {
-  const { sock, msg, chatJid, session, choice } = params;
+  const { sock, msg, chatJid, senderJid, user, session, choice } = params;
   const cfg = getBotConfig();
+  const ttlMin = Math.max(1, Math.round(cfg.sessionTtlSeconds / 60));
+
+  // Studio Step 1: Image Choice (1. Stiker biasa, 2. Stiker + Sound, 3. Batal)
+  if (session.sessionState === 'STUDIO_IMAGE_CHOICE') {
+    if (!session.mediaPath || !fs.existsSync(session.mediaPath)) {
+      await sendStatusMsg(sock, chatJid, '🖼️ Kirim foto atau gambar terlebih dahulu ke sesi Studio ya, atau ketik *batal*.', msg);
+      return;
+    }
+    if (choice === 1) {
+      sessionManager.updateMediaSession(session.sessionId, {
+        selectedMode: 'static_sticker',
+        audioSource: 'none',
+        replacementEnabled: false,
+        sessionState: 'QUEUED',
+        studioStep: null,
+      });
+      await executeMediaSessionJob({ sock, msg, chatJid, sessionId: session.sessionId });
+      return;
+    }
+    if (choice === 2) {
+      const favs = listSoundFavorites(user.id);
+      const prompt = await sendStatusMsg(sock, chatJid, formatStudioSourcePrompt(cfg, favs, ttlMin), msg);
+      sessionManager.updateMediaSession(session.sessionId, {
+        selectedMode: 'sound_sticker_image',
+        audioSource: 'attached',
+        sessionState: 'STUDIO_SOURCE_CHOICE',
+        studioStep: 'SOURCE_CHOICE',
+        promptMessageId: prompt?.key?.id || session.promptMessageId,
+        refreshTtl: true,
+      });
+      return;
+    }
+    if (choice === 3) {
+      sessionManager.cancelSessionById(session.sessionId, 'CANCELLED');
+      await sendStatusMsg(sock, chatJid, '❎ Sesi Image + Sound Studio dibatalkan.', msg);
+      return;
+    }
+    await sendStatusMsg(sock, chatJid, 'Balas *1* (Stiker biasa), *2* (Stiker + Sound), atau *3* (Batal).', msg);
+    return;
+  }
+
+  // Studio Step 2: Source Choice (1..7, 8=Batal)
+  if (session.sessionState === 'STUDIO_SOURCE_CHOICE') {
+    if (choice === 8) {
+      sessionManager.cancelSessionById(session.sessionId, 'CANCELLED');
+      await sendStatusMsg(sock, chatJid, '❎ Sesi Image + Sound Studio dibatalkan.', msg);
+      return;
+    }
+
+    const sourcePrompts: Record<number, string> = {
+      1: '🎵 Sip! Kirim *file audio* (MP3/OGG/WAV/M4A) sekarang ya.',
+      2: '🎙️ Sip! Rekam dan kirim *voice note* kamu sekarang ya.',
+      3: '🎬 Sip! Kirim *video* ke sini, nanti suaranya otomatis aku ekstrak untuk stiker fotomu.',
+      4: '🔗 Sip! Kirim *link video TikTok* ke sini ya, suaranya otomatis aku ambil buat stikermu.',
+      5: '🔗 Sip! Kirim *link Instagram* publik ke sini ya.',
+      6: '🔗 Sip! Kirim *link YouTube* publik ke sini ya.',
+      7: '🔗 Sip! Kirim *link media/audio/video* lainnya ke sini ya.',
+    };
+    const promptText = sourcePrompts[choice];
+    if (!promptText) {
+      await sendStatusMsg(sock, chatJid, 'Balas angka *1* sampai *8*, atau langsung kirim audio/video/link ke sini.', msg);
+      return;
+    }
+
+    const favs = listSoundFavorites(user.id);
+    const favHint = favs.length > 0 ? `\nAtau ketik *fav 1* (lihat daftar: *soundlist*).` : '';
+    const prompt = await sendStatusMsg(sock, chatJid, `${promptText}${favHint}\n_Berlaku ${ttlMin} menit._`, msg);
+    sessionManager.updateMediaSession(session.sessionId, {
+      sessionState: 'STUDIO_AWAITING_MEDIA',
+      studioStep: 'AWAITING_MEDIA',
+      promptMessageId: prompt?.key?.id || session.promptMessageId,
+      refreshTtl: true,
+    });
+    return;
+  }
+
+  // Studio Step 5: Preview Confirmation (1=Lanjutkan, 2=Ubah audio, 3=Ubah gambar, 4=Batalkan)
+  if (session.sessionState === 'STUDIO_PREVIEW') {
+    if (choice === 1) {
+      await runStudioExecute({ sock, msg, chatJid, senderJid, user, session });
+      return;
+    }
+    if (choice === 2) {
+      const favs = listSoundFavorites(user.id);
+      const prompt = await sendStatusMsg(sock, chatJid, formatStudioSourcePrompt(cfg, favs, ttlMin), msg);
+      sessionManager.updateMediaSession(session.sessionId, {
+        audioPath: null,
+        sessionState: 'STUDIO_SOURCE_CHOICE',
+        studioStep: 'SOURCE_CHOICE',
+        promptMessageId: prompt?.key?.id || session.promptMessageId,
+        refreshTtl: true,
+      });
+      return;
+    }
+    if (choice === 3) {
+      const prompt = await sendStatusMsg(
+        sock,
+        chatJid,
+        '🖼️ Silakan kirim foto/gambar baru sekarang untuk mengganti gambar sebelumnya di Studio.',
+        msg
+      );
+      sessionManager.updateMediaSession(session.sessionId, {
+        mediaPath: null,
+        sessionState: 'STUDIO_IMAGE_CHOICE',
+        studioStep: 'IMAGE_CHOICE',
+        promptMessageId: prompt?.key?.id || session.promptMessageId,
+        refreshTtl: true,
+      });
+      return;
+    }
+    if (choice === 4) {
+      sessionManager.cancelSessionById(session.sessionId, 'CANCELLED');
+      await sendStatusMsg(sock, chatJid, '❎ Sesi Image + Sound Studio dibatalkan.', msg);
+      return;
+    }
+    await sendStatusMsg(
+      sock,
+      chatJid,
+      'Balas *1* (Lanjutkan), *2* (Ubah audio), *3* (Ubah gambar), atau *4* (Batalkan).',
+      msg
+    );
+    return;
+  }
+
   const isVideo = session.inputMediaType === 'video' || session.inputMediaType === 'url_video';
 
   if (isVideo) {
@@ -472,6 +881,7 @@ export async function handleUserChoiceSelection(params: {
       sessionManager.updateMediaSession(session.sessionId, {
         selectedMode: 'animated_sticker',
         audioSource: 'none',
+        videoAudioBehavior: 'mute',
         replacementEnabled: false,
         sessionState: 'QUEUED',
       });
@@ -492,6 +902,7 @@ export async function handleUserChoiceSelection(params: {
       sessionManager.updateMediaSession(session.sessionId, {
         selectedMode: 'sound_sticker_original',
         audioSource: 'original',
+        videoAudioBehavior: 'original',
         replacementEnabled: false,
         sessionState: 'QUEUED',
       });
@@ -500,7 +911,6 @@ export async function handleUserChoiceSelection(params: {
     }
 
     if (choice === 3) {
-      const ttlMin = Math.max(1, Math.round(cfg.sessionTtlSeconds / 60));
       const prompt = await sendStatusMsg(
         sock,
         chatJid,
@@ -510,6 +920,7 @@ export async function handleUserChoiceSelection(params: {
       sessionManager.updateMediaSession(session.sessionId, {
         selectedMode: 'sound_sticker_replace',
         audioSource: 'replacement',
+        videoAudioBehavior: 'replace',
         replacementEnabled: true,
         sessionState: 'AWAITING_AUDIO',
         promptMessageId: prompt?.key?.id || session.promptMessageId,
@@ -517,12 +928,25 @@ export async function handleUserChoiceSelection(params: {
       });
       return;
     }
-  } else {
-    // Image session choices
-    if (choice === 1) {
+
+    if (choice === 4) {
+      if (!session.hasOriginalAudio) {
+        await sendStatusMsg(
+          sock,
+          chatJid,
+          '⚠️ Video ini tidak memiliki suara asli untuk di-loop.\nBalas *1* untuk *Animated Sticker* atau *3* untuk *Ganti Audio*.',
+          msg
+        );
+        return;
+      }
       sessionManager.updateMediaSession(session.sessionId, {
-        selectedMode: 'static_sticker',
-        audioSource: 'none',
+        selectedMode: 'sound_sticker_loop_original',
+        audioSource: 'loop_original',
+        videoAudioBehavior: 'loop_original',
+        audioEditSettings: {
+          ...session.audioEditSettings,
+          loopToFit: true,
+        },
         replacementEnabled: false,
         sessionState: 'QUEUED',
       });
@@ -530,17 +954,26 @@ export async function handleUserChoiceSelection(params: {
       return;
     }
 
-    if (choice === 2) {
-      const ttlMin = Math.max(1, Math.round(cfg.sessionTtlSeconds / 60));
+    if (choice === 5) {
+      if (!session.hasOriginalAudio) {
+        await sendStatusMsg(
+          sock,
+          chatJid,
+          '⚠️ Video ini tidak memiliki suara asli untuk di-mix.\nBalas *3* untuk mengganti dengan audio baru, atau *1* untuk *Animated Sticker*.',
+          msg
+        );
+        return;
+      }
       const prompt = await sendStatusMsg(
         sock,
         chatJid,
-        formatAwaitingAudioPrompt(cfg, 'image', ttlMin),
+        formatAwaitingAudioPrompt(cfg, 'mix', ttlMin),
         msg
       );
       sessionManager.updateMediaSession(session.sessionId, {
-        selectedMode: 'sound_sticker_image',
-        audioSource: 'attached',
+        selectedMode: 'sound_sticker_mix',
+        audioSource: 'mix',
+        videoAudioBehavior: 'mix',
         replacementEnabled: false,
         sessionState: 'AWAITING_AUDIO',
         promptMessageId: prompt?.key?.id || session.promptMessageId,
@@ -552,10 +985,72 @@ export async function handleUserChoiceSelection(params: {
     await sendStatusMsg(
       sock,
       chatJid,
-      'Buat gambar, balas angka *1* (Static Sticker) atau *2* (Sound Sticker) aja ya, atau ketik *batal*.',
+      'Untuk video, balas angka *1* sampai *5* ya, atau ketik *batal*.',
       msg
     );
+    return;
   }
+
+  // Standard Image session choices (1=Static, 2=Direct Sound Sticker, 3=Studio, 4=Batal)
+  if (choice === 1) {
+    sessionManager.updateMediaSession(session.sessionId, {
+      selectedMode: 'static_sticker',
+      audioSource: 'none',
+      replacementEnabled: false,
+      sessionState: 'QUEUED',
+    });
+    await executeMediaSessionJob({ sock, msg, chatJid, sessionId: session.sessionId });
+    return;
+  }
+
+  if (choice === 2) {
+    const prompt = await sendStatusMsg(
+      sock,
+      chatJid,
+      formatAwaitingAudioPrompt(cfg, 'image', ttlMin),
+      msg
+    );
+    sessionManager.updateMediaSession(session.sessionId, {
+      selectedMode: 'sound_sticker_image',
+      audioSource: 'attached',
+      replacementEnabled: false,
+      sessionState: 'AWAITING_AUDIO',
+      promptMessageId: prompt?.key?.id || session.promptMessageId,
+      refreshTtl: true,
+    });
+    return;
+  }
+
+  if (choice === 3) {
+    if (!cfg.studioEnabled) {
+      await sendStatusMsg(sock, chatJid, 'ℹ️ *Image + Sound Studio* sedang dinonaktifkan admin. Balas *1* atau *2* ya.', msg);
+      return;
+    }
+    const favs = listSoundFavorites(user.id);
+    const prompt = await sendStatusMsg(sock, chatJid, formatStudioSourcePrompt(cfg, favs, ttlMin), msg);
+    sessionManager.updateMediaSession(session.sessionId, {
+      selectedMode: 'sound_sticker_image',
+      audioSource: 'attached',
+      sessionState: 'STUDIO_SOURCE_CHOICE',
+      studioStep: 'SOURCE_CHOICE',
+      promptMessageId: prompt?.key?.id || session.promptMessageId,
+      refreshTtl: true,
+    });
+    return;
+  }
+
+  if (choice === 4) {
+    sessionManager.cancelSessionById(session.sessionId, 'CANCELLED');
+    await sendStatusMsg(sock, chatJid, '❎ Pembuatan stiker gambar dibatalkan.', msg);
+    return;
+  }
+
+  await sendStatusMsg(
+    sock,
+    chatJid,
+    'Untuk gambar, balas angka *1* (Stiker biasa), *2* (Stiker + Sound), *3* (Studio), atau *4* (Batal).',
+    msg
+  );
 }
 
 async function handleIncomingVideo(params: {
@@ -565,12 +1060,72 @@ async function handleIncomingVideo(params: {
   senderJid: string;
   user: UserRecord;
   caption?: string;
+  quotedId?: string | null;
 }): Promise<void> {
-  const { sock, msg, chatJid, senderJid, user, caption } = params;
+  const { sock, msg, chatJid, senderJid, user, caption, quotedId } = params;
   const cfg = getBotConfig();
   const content = extractMessageContent(msg.message);
   const fileLength = Number(content?.videoMessage?.fileLength || 0);
   const maxBytes = cfg.maxVideoSizeMb * 1024 * 1024;
+
+  // Check if user is actively waiting for audio in Studio, or explicitly quoted an AWAITING_AUDIO prompt/media to extract audio from video
+  const awaitingAudio = sessionManager.findMatchingAudioSession({
+    userJid: senderJid,
+    chatJid,
+    quotedStanzaId: quotedId,
+  });
+  const isExplicitQuotedMatch = Boolean(
+    quotedId &&
+      awaitingAudio.match &&
+      (awaitingAudio.match.originalMessageId === quotedId || awaitingAudio.match.promptMessageId === quotedId)
+  );
+  if (awaitingAudio.match && (isStudioAudioState(awaitingAudio.match.sessionState) || isExplicitQuotedMatch)) {
+    const targetSession = awaitingAudio.match;
+    if (fileLength > maxBytes) {
+      await sendStatusMsg(
+        sock,
+        chatJid,
+        `❌ Ukuran video terlalu besar untuk ekstrak audio (maks ${cfg.maxVideoSizeMb} MB).`,
+        msg
+      );
+      return;
+    }
+    const ack = await sendStatusMsg(sock, chatJid, '🎵 Mengekstrak audio dari video...', msg);
+    try {
+      const videoBuffer = await fetchIncomingMediaBuffer(msg, sock);
+      if (videoBuffer.length > maxBytes) {
+        throw new Error(`Ukuran video melebihi batas ${cfg.maxVideoSizeMb} MB.`);
+      }
+      const extracted = await extractAudioFromVideo(videoBuffer, {
+        maxDurationSeconds: isStudioAudioState(targetSession.sessionState)
+          ? Math.max(cfg.maxStickerDuration, 30)
+          : cfg.maxStickerDuration,
+      });
+      const tempAudioPath = resolveConfinedTempPath(
+        `sess_vid_aud_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.ogg`
+      );
+      fs.writeFileSync(tempAudioPath, extracted.opusBuffer);
+      await attachAudioToAwaitingSession({
+        sock,
+        msg,
+        chatJid,
+        session: targetSession,
+        tempAudioPath,
+        audioSource: isStudioAudioState(targetSession.sessionState) ? 'attached' : targetSession.audioSource,
+        durationSeconds: extracted.durationSeconds,
+      });
+      return;
+    } catch (err) {
+      sessionManager.updateMediaSession(targetSession.sessionId, { refreshTtl: true });
+      await updateProgressMsg(
+        sock,
+        chatJid,
+        ack?.key,
+        `❌ Gagal mengekstrak suara video: ${sanitizeErrorMessage(err)}. Kirim video bersuara, file audio, atau voice note lain ya.`
+      );
+      return;
+    }
+  }
 
   if (fileLength > maxBytes) {
     await sendStatusMsg(
@@ -715,6 +1270,106 @@ async function handleIncomingImage(params: {
     return;
   }
 
+  // Check active Batch Mode or empty Studio Image slot first
+  const batchSession = sessionManager.findBatchSession(senderJid, chatJid);
+  if (batchSession) {
+    if (batchSession.batchItems.length >= appConfig.maxBatchItems) {
+      await sendStatusMsg(
+        sock,
+        chatJid,
+        `📦 Batas maksimum batch (${appConfig.maxBatchItems} gambar) sudah tercapai. Ketik *selesai* untuk memproses sekarang atau *batal*.`,
+        msg
+      );
+      return;
+    }
+    try {
+      const buffer = await fetchIncomingMediaBuffer(msg, sock);
+      if (buffer.length > maxBytes) {
+        throw new Error(`Ukuran gambar melebihi batas ${cfg.maxImageSizeMb} MB.`);
+      }
+      const tempBatchPath = resolveConfinedTempPath(
+        `batch_img_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.bin`
+      );
+      fs.writeFileSync(tempBatchPath, buffer);
+      const updated = sessionManager.addBatchItemToSession(batchSession.sessionId, {
+        mediaPath: tempBatchPath,
+        mimeType: content?.imageMessage?.mimetype || 'image/jpeg',
+      });
+      const total = updated?.batchItems.length || batchSession.batchItems.length + 1;
+      await sendStatusMsg(
+        sock,
+        chatJid,
+        `📸 Gambar ke-*${total}* masuk antrean batch (${total}/${appConfig.maxBatchItems}). Kirim gambar lagi atau ketik *selesai*!`,
+        msg
+      );
+    } catch (err) {
+      await sendStatusMsg(sock, chatJid, `❌ Gagal menambahkan gambar ke batch: ${sanitizeErrorMessage(err)}`, msg);
+    }
+    return;
+  }
+
+  const pendingStudioImg = sessionManager
+    .listActiveMediaSessionsForUser(senderJid, chatJid)
+    .find((s) => s.sessionState === 'STUDIO_IMAGE_CHOICE' && !s.mediaPath);
+
+  if (pendingStudioImg) {
+    try {
+      const buffer = await fetchIncomingMediaBuffer(msg, sock);
+      if (buffer.length > maxBytes) {
+        throw new Error(`Ukuran gambar melebihi batas ${cfg.maxImageSizeMb} MB.`);
+      }
+      const tempImgPath = resolveConfinedTempPath(
+        `studio_img_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.bin`
+      );
+      fs.writeFileSync(tempImgPath, buffer);
+      const ttlMin = Math.max(1, Math.round(cfg.sessionTtlSeconds / 60));
+      const hasExistingAudio = Boolean(pendingStudioImg.audioPath && fs.existsSync(pendingStudioImg.audioPath));
+      if (hasExistingAudio) {
+        const favCount = listSoundFavorites(user.id).length;
+        const updatedSession = sessionManager.updateMediaSession(pendingStudioImg.sessionId, {
+          mediaPath: tempImgPath,
+          mediaSize: buffer.length,
+          originalMessageId: msg.key.id || pendingStudioImg.originalMessageId,
+          sessionState: 'STUDIO_PREVIEW',
+          studioStep: 'PREVIEW',
+          refreshTtl: true,
+        });
+        if (updatedSession) {
+          await runStudioPreview({ sock, msg, chatJid, senderJid, user, session: updatedSession });
+          return;
+        }
+        await sendStatusMsg(
+          sock,
+          chatJid,
+          formatStudioPreviewSummary(cfg, pendingStudioImg, favCount),
+          msg
+        );
+        return;
+      }
+
+      const menuText = formatImageChoiceMenu({
+        cfg,
+        ttlMinutes: ttlMin,
+        cropMode: pendingStudioImg.cropMode,
+        qualityPreset: pendingStudioImg.qualityPreset,
+        inStudioMode: true,
+      });
+      const promptMsg = await sendStatusMsg(sock, chatJid, menuText, msg);
+      sessionManager.updateMediaSession(pendingStudioImg.sessionId, {
+        mediaPath: tempImgPath,
+        mediaSize: buffer.length,
+        originalMessageId: msg.key.id || pendingStudioImg.originalMessageId,
+        promptMessageId: promptMsg?.key?.id || pendingStudioImg.promptMessageId,
+        sessionState: 'STUDIO_IMAGE_CHOICE',
+        studioStep: 'IMAGE_CHOICE',
+        refreshTtl: true,
+      });
+    } catch (err) {
+      await sendStatusMsg(sock, chatJid, formatSeriousErrorReply(cfg, sanitizeErrorMessage(err)), msg);
+    }
+    return;
+  }
+
   const guard = checkRateAndConcurrencyLimits(user.id);
   if (!guard.ok) {
     await sendStatusMsg(sock, chatJid, guard.message, msg);
@@ -835,17 +1490,28 @@ async function handleIncomingAudio(params: {
   }
 
   if (!lookup.match) {
-    // Check if user has a media awaiting initial 1/2/3 selection first
     const choiceSession = sessionManager.findMediaChoiceSession(senderJid, chatJid, quotedId);
     if (choiceSession) {
       const hint =
         choiceSession.inputMediaType === 'image' || choiceSession.inputMediaType === 'url_image'
-          ? '2'
-          : '3';
+          ? '2* atau *3 (Studio)'
+          : '3* (Ganti Audio) atau *5 (Mix Audio)';
       await sendStatusMsg(
         sock,
         chatJid,
-        `ℹ️ Media kamu masih menunggu pilihan mode stiker. Balas angka *${hint}* terlebih dahulu untuk masuk mode tambah/ganti audio, lalu kirim audionya ya.`,
+        `ℹ️ Media kamu masih menunggu pilihan mode stiker. Balas angka *${hint}* terlebih dahulu, lalu kirim audionya ya.`,
+        msg
+      );
+      return;
+    }
+
+    // Check if user has a Studio session without image yet
+    const studioNoImg = sessionManager.findStudioSession(senderJid, chatJid, quotedId);
+    if (studioNoImg && !studioNoImg.mediaPath) {
+      await sendStatusMsg(
+        sock,
+        chatJid,
+        '🖼️ Kamu sedang di *Image + Sound Studio*. Kirim fotonya dulu ya sebelum mengirim audio!',
         msg
       );
       return;
@@ -875,7 +1541,6 @@ async function handleIncomingAudio(params: {
     maxDurationSeconds: cfg.maxStickerDuration,
   });
   if (!check.valid) {
-    // Keep AWAITING_AUDIO alive & refresh TTL so user can retry with valid audio
     sessionManager.updateMediaSession(session.sessionId, { refreshTtl: true });
     await sendStatusMsg(sock, chatJid, `❌ Audio tidak valid: ${check.error}`, msg);
     return;
@@ -886,17 +1551,14 @@ async function handleIncomingAudio(params: {
   );
   fs.writeFileSync(tempAudioPath, audioBuffer);
 
-  sessionManager.updateMediaSession(session.sessionId, {
-    audioPath: tempAudioPath,
-    audioSource: session.replacementEnabled ? 'replacement' : 'attached',
-    sessionState: 'QUEUED',
-  });
-
-  await executeMediaSessionJob({
+  await attachAudioToAwaitingSession({
     sock,
     msg,
     chatJid,
-    sessionId: session.sessionId,
+    session,
+    tempAudioPath,
+    audioSource: session.selectedMode === 'sound_sticker_mix' ? 'mix' : session.replacementEnabled ? 'replacement' : 'attached',
+    durationSeconds: check.probe?.durationSeconds ?? null,
   });
 }
 
@@ -907,9 +1569,74 @@ async function handleIncomingUrl(params: {
   senderJid: string;
   user: UserRecord;
   url: string;
+  quotedId?: string | null;
 }): Promise<void> {
-  const { sock, msg, chatJid, senderJid, user, url } = params;
+  const { sock, msg, chatJid, senderJid, user, url, quotedId } = params;
   const cfg = getBotConfig();
+
+  const awaitingAudio = sessionManager.findMatchingAudioSession({
+    userJid: senderJid,
+    chatJid,
+    quotedStanzaId: quotedId,
+  });
+
+  if (awaitingAudio.match) {
+    const targetSession = awaitingAudio.match;
+    const ack = await sendStatusMsg(sock, chatJid, '🔎 Mengambil dan mengekstrak audio dari link...', msg);
+    const outcome = await providerRegistry.resolveUrl(url);
+    if (!outcome.ok || !outcome.media) {
+      sessionManager.updateMediaSession(targetSession.sessionId, { refreshTtl: true });
+      await updateProgressMsg(
+        sock,
+        chatJid,
+        ack?.key,
+        `${outcome.reason || 'Link belum didukung untuk ekstraksi audio langsung.'}\n\nKamu tetap bisa mengirim file audio, voice note, video, atau link publik lain (atau ketik *batal*).`
+      );
+      return;
+    }
+
+    const rawMedia = outcome.media.audioBuffer || outcome.media.videoBuffer;
+    if (!rawMedia) {
+      sessionManager.updateMediaSession(targetSession.sessionId, { refreshTtl: true });
+      await updateProgressMsg(
+        sock,
+        chatJid,
+        ack?.key,
+        'ℹ️ Link tersebut hanya berisi gambar tanpa suara. Kirim link video/audio lain atau file audio ya.'
+      );
+      return;
+    }
+
+    try {
+      const extracted = await extractAudioFromVideo(rawMedia, {
+        maxDurationSeconds: isStudioAudioState(targetSession.sessionState)
+          ? Math.max(cfg.maxStickerDuration, 30)
+          : cfg.maxStickerDuration,
+      });
+      const tempAudioPath = resolveConfinedTempPath(
+        `sess_url_aud_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.ogg`
+      );
+      fs.writeFileSync(tempAudioPath, extracted.opusBuffer);
+      await attachAudioToAwaitingSession({
+        sock,
+        msg,
+        chatJid,
+        session: targetSession,
+        tempAudioPath,
+        audioSource: 'url_extracted',
+        durationSeconds: extracted.durationSeconds,
+      });
+    } catch (err) {
+      sessionManager.updateMediaSession(targetSession.sessionId, { refreshTtl: true });
+      await updateProgressMsg(
+        sock,
+        chatJid,
+        ack?.key,
+        `❌ Gagal mengekstrak audio dari link: ${sanitizeErrorMessage(err)}`
+      );
+    }
+    return;
+  }
 
   const guard = checkRateAndConcurrencyLimits(user.id);
   if (!guard.ok) {
@@ -921,21 +1648,12 @@ async function handleIncomingUrl(params: {
   const outcome = await providerRegistry.resolveUrl(url);
 
   if (!outcome.ok || !outcome.media) {
-    await updateProgressMsg(
-      sock,
-      chatJid,
-      ack?.key,
+    const fallbackReason =
       outcome.reason ||
-        'Maaf, sumber link ini belum mendukung pengambilan video secara langsung. Kamu bisa mengirimkan file video aslinya melalui WhatsApp.'
-    );
+      'Maaf, sumber link ini belum mendukung pengambilan media secara langsung. Kamu bisa mengirimkan file media aslinya melalui WhatsApp.';
+    await updateProgressMsg(sock, chatJid, ack?.key, fallbackReason);
     if (!ack?.key) {
-      await sendStatusMsg(
-        sock,
-        chatJid,
-        outcome.reason ||
-          'Maaf, sumber link ini belum mendukung pengambilan video secara langsung. Kamu bisa mengirimkan file video aslinya melalui WhatsApp.',
-        msg
-      );
+      await sendStatusMsg(sock, chatJid, fallbackReason, msg);
     }
     return;
   }
@@ -994,6 +1712,16 @@ async function handleIncomingUrl(params: {
       return;
     }
 
+    if (media.mediaKind === 'audio' && media.audioBuffer) {
+      await updateProgressMsg(
+        sock,
+        chatJid,
+        ack?.key,
+        '🎵 Link berisi audio langsung. Ketik *studio* atau kirim gambar terlebih dahulu, lalu kirim link ini untuk dijadikan Sound Sticker!'
+      );
+      return;
+    }
+
     if (media.videoBuffer) {
       const tempVidPath = resolveConfinedTempPath(
         `url_vid_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.bin`
@@ -1019,7 +1747,7 @@ async function handleIncomingUrl(params: {
         durationSeconds: probe.durationSeconds,
       });
 
-      // If TikTok delivered separate audio stream and container had none, attach it temporarily
+      // If provider delivered separate audio stream and container had none, attach it temporarily
       if (media.audioBuffer && !probe.hasAudio) {
         const tempAud = resolveConfinedTempPath(
           `url_aud_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.bin`
@@ -1086,20 +1814,27 @@ export async function executeMediaSessionJob(params: {
   const startedAt = Date.now();
   const mode = session.selectedMode || 'animated_sticker';
   const isSound =
-    mode === 'sound_sticker_original' || mode === 'sound_sticker_replace' || mode === 'sound_sticker_image';
+    mode === 'sound_sticker_original' ||
+    mode === 'sound_sticker_replace' ||
+    mode === 'sound_sticker_image' ||
+    mode === 'sound_sticker_mix' ||
+    mode === 'sound_sticker_loop_original';
+
   const trimRange =
     session.trimStart != null && session.trimEnd != null ? `${session.trimStart}-${session.trimEnd}` : null;
 
   const jobInputType =
     session.sourcePlatform === 'tiktok'
       ? 'tiktok'
-      : mode === 'sound_sticker_replace'
+      : mode === 'sound_sticker_replace' || mode === 'sound_sticker_mix'
         ? 'video_audio'
         : mode === 'sound_sticker_image'
           ? 'image_audio'
           : session.inputMediaType === 'image' || session.inputMediaType === 'url_image'
             ? 'image'
-            : 'video';
+            : session.sourceUrl
+              ? 'url'
+              : 'video';
 
   const jobOutputType =
     mode === 'static_sticker' ? 'static_sticker' : mode === 'animated_sticker' ? 'animated_sticker' : 'sound_sticker';
@@ -1219,11 +1954,11 @@ export async function executeMediaSessionJob(params: {
         return true;
       }
 
-      // Native Sound Sticker Path (Original video audio, Replacement video audio, or Image + Audio)
+      // Native Sound Sticker Path (Original, Replacement, Loop Original, Mix, or Image/Studio + Audio)
       const soundInputType =
         mode === 'sound_sticker_image'
           ? 'image_audio'
-          : mode === 'sound_sticker_replace'
+          : mode === 'sound_sticker_replace' || mode === 'sound_sticker_mix'
             ? 'video_audio'
             : session.sourcePlatform === 'tiktok'
               ? 'tiktok'
@@ -1240,6 +1975,9 @@ export async function executeMediaSessionJob(params: {
         mediaBuffer,
         audioBuffer,
         replaceAudio: mode === 'sound_sticker_replace' || session.replacementEnabled,
+        mixAudio: mode === 'sound_sticker_mix',
+        loopOriginalAudio: mode === 'sound_sticker_loop_original',
+        audioEditSettings: session.audioEditSettings,
         audioMode: session.audioSource,
         quoted: msg,
         botName: cfg.botName,
@@ -1370,9 +2108,13 @@ export async function retryLatestFailedJob(params: {
         ? 'animated_sticker'
         : job.inputType === 'image_audio'
           ? 'sound_sticker_image'
-          : job.audioMode === 'replacement' || job.inputType === 'video_audio'
-            ? 'sound_sticker_replace'
-            : 'sound_sticker_original';
+          : job.audioMode === 'mix'
+            ? 'sound_sticker_mix'
+            : job.audioMode === 'loop_original'
+              ? 'sound_sticker_loop_original'
+              : job.audioMode === 'replacement' || job.inputType === 'video_audio'
+                ? 'sound_sticker_replace'
+                : 'sound_sticker_original';
 
   const session = sessionManager.createMediaSession({
     userId: user.id,
@@ -1384,8 +2126,8 @@ export async function retryLatestFailedJob(params: {
     sessionState: 'QUEUED',
     selectedMode,
     mediaPath: tempMediaCopy,
-    hasOriginalAudio: job.audioMode === 'original',
-    cropMode: job.cropMode || 'FIT',
+    hasOriginalAudio: job.audioMode === 'original' || job.audioMode === 'mix' || job.audioMode === 'loop_original',
+    cropMode: job.cropMode || 'AUTO',
     qualityPreset: job.qualityPreset || 'BALANCED',
     mediaSize: job.inputFileSize,
   });

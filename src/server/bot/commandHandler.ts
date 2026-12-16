@@ -1,6 +1,9 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
 import { appConfig } from '../config';
-import { probeMediaCapabilities } from '../media/mediaProcessor';
+import { extractAudioFromVideo, probeMediaCapabilities, probeMediaStream } from '../media/mediaProcessor';
+import { resolveConfinedTempPath } from '../media/security';
 import {
   addAdminWithSocketResolution,
   checkAdminPermission,
@@ -26,26 +29,50 @@ import {
   updateBugReport,
 } from '../services/bugReportService';
 import { getBotConfig, renderTemplatePlaceholders, resetWelcomeMessage, updateBotConfig } from '../services/configService';
-import { sessionManager } from '../services/sessionService';
+import { DEFAULT_AUDIO_EDIT_SETTINGS, sessionManager } from '../services/sessionService';
 import {
+  countAllSoundFavorites,
+  deleteSoundFavorite,
   getRetryableFailedJobForUser,
   getStickerUserSettings,
+  getStudioJobMetrics,
   getUserByIdentifier,
   getUserStatistics,
+  listSoundFavorites,
   listStickerJobs,
   listUsers,
+  saveSoundFavorite,
   setAnnouncementOptIn,
   updateStickerUserSettings,
 } from '../services/userService';
-import { ALL_PERMISSIONS, type Permission, type UserRecord } from '../../shared/types';
+import {
+  ALL_PERMISSIONS,
+  type MediaSessionRecord,
+  type Permission,
+  type PlatformProviderId,
+  type UserRecord,
+} from '../../shared/types';
 import { whatsappManager } from './connectionManager';
 import { getSoundStickerCompatibility } from '../../services/soundSticker/soundSticker.service';
-import { formatCompactHealthSummary, getSystemHealthSnapshot } from '../services/healthService';
+import { formatCompactHealthSummary, getDirSizeBytes, getSystemHealthSnapshot } from '../services/healthService';
 import { getUpdateCenterData, runUpdateCheck } from '../../services/update/update.manager';
 import { listUpdateHistory } from '../../services/update/update.logger';
-import { formatStartInfoReply } from './conversation';
+import { providerRegistry } from '../../services/providers/provider.registry';
+import {
+  formatAudioEditMenu,
+  formatMainMenuBox,
+  formatStartInfoReply,
+  formatStudioEntryPrompt,
+  formatStudioSourcePrompt,
+} from './conversation';
 import type { SenderIdentity } from './senderIdentity';
-import { parseBotCommand, parseCropArg, parseQualityArg, parseTrimRange } from './commandParser';
+import {
+  parseAudioEditCommand,
+  parseBotCommand,
+  parseCropArg,
+  parseQualityArg,
+  parseTrimRange,
+} from './commandParser';
 
 async function reply(sock: WASocket, chatJid: string, text: string, quoted?: WAMessage): Promise<WAMessage | undefined> {
   return sock.sendMessage(chatJid, { text }, { quoted });
@@ -59,6 +86,15 @@ export type RetryJobRunner = (params: {
   user: UserRecord;
 }) => Promise<boolean>;
 
+export type StudioSessionCallback = (params: {
+  sock: WASocket;
+  msg: WAMessage;
+  chatJid: string;
+  senderJid: string;
+  user: UserRecord;
+  session: MediaSessionRecord;
+}) => Promise<boolean>;
+
 export async function handleBotCommand(params: {
   sock: WASocket;
   msg: WAMessage;
@@ -68,8 +104,23 @@ export async function handleBotCommand(params: {
   user: UserRecord;
   rawText: string;
   onRetryJob?: RetryJobRunner;
+  onStudioPreview?: StudioSessionCallback;
+  onStudioExecute?: StudioSessionCallback;
+  onBatchExecute?: StudioSessionCallback;
 }): Promise<boolean> {
-  const { sock, msg, chatJid, senderJid, senderIdentity, user, rawText, onRetryJob } = params;
+  const {
+    sock,
+    msg,
+    chatJid,
+    senderJid,
+    senderIdentity,
+    user,
+    rawText,
+    onRetryJob,
+    onStudioPreview,
+    onStudioExecute,
+    onBatchExecute,
+  } = params;
   const identityArg: SenderIdentity | string = senderIdentity || senderJid;
   const authResult = checkAdminPermission(identityArg);
   const isVerifiedAdmin = authResult.allowed;
@@ -78,7 +129,6 @@ export async function handleBotCommand(params: {
 
   const { command: cmd, argsText } = parsed;
   const cfg = getBotConfig();
-  const isEn = cfg.language === 'en';
 
   switch (cmd) {
     case 'start': {
@@ -93,21 +143,373 @@ export async function handleBotCommand(params: {
     }
 
     case 'menu': {
-      const text = isEn
-        ? `*${cfg.botName}* (v${appConfig.appVersion})\n\nSend a video, image, or supported link to start — I will show you the options before processing!\n\n*STICKER MAKER*\n• stiker — Guide for static & animated stickers\n• sound — Guide for Native Sound Stickers\n\n*CUSTOMIZATION*\n• potong <start-end> — Trim video duration (e.g. potong 00:02-00:05)\n• crop <fit|fill|center> — Set sticker framing\n• kualitas <small|balanced|high> — Set quality preset\n\n*PROCESS MANAGEMENT*\n• progress — Check active session status\n• riwayat — View your last 5 sticker jobs\n• ulangi — Retry your last failed job\n• batal — Cancel active process\n\n*INFORMATION*\n• status — Bot & media engine status\n• info — About this bot\n• help — Full command guide\n\n*SUPPORT*\n• bug — Report an issue\n• myreports — View your bug reports\n\n*PREFERENCE*\n• startinfo — Enable announcements\n• stopinfo — Disable announcements\n\n_${cfg.footer}_`
-        : `*${cfg.botName}* (v${appConfig.appVersion})\n\nCukup kirim video, gambar, atau link yang didukung — nanti aku tampilkan pilihannya sebelum diproses!\n\n*STICKER MAKER*\n• stiker — Panduan membuat stiker\n• sound — Panduan membuat sound sticker\n\n*CUSTOMIZATION*\n• potong <awal-akhir> — Potong durasi video (contoh: potong 00:02-00:05)\n• crop <fit|fill|center> — Atur pemotongan frame stiker\n• kualitas <small|balanced|high> — Atur preset kualitas stiker\n\n*PROCESS MANAGEMENT*\n• progress — Cek status proses aktifmu\n• riwayat — Lihat 5 riwayat stiker terakhirmu\n• ulangi — Ulangi proses terakhir yang gagal\n• batal — Batalkan proses yang sedang berjalan\n\n*INFORMATION*\n• status — Status bot & media engine\n• info — Informasi tentang bot\n• help — Daftar lengkap perintah\n\n*SUPPORT*\n• bug — Laporkan kendala atau bug\n• myreports — Lihat status laporan bug kamu\n\n*PREFERENCE*\n• startinfo — Aktifkan pengumuman bot\n• stopinfo — Matikan pengumuman bot\n\n_${cfg.footer}_`;
-      await reply(sock, chatJid, text, msg);
+      await reply(sock, chatJid, formatMainMenuBox(cfg, appConfig.appVersion), msg);
+      return true;
+    }
+
+    case 'studio': {
+      if (!cfg.studioEnabled) {
+        await reply(sock, chatJid, 'ℹ️ Fitur *Image + Sound Studio* sedang dinonaktifkan sementara oleh admin.', msg);
+        return true;
+      }
+      const existingImgSession = sessionManager
+        .listActiveMediaSessionsForUser(senderJid, chatJid)
+        .find(
+          (s) =>
+            (s.inputMediaType === 'image' || s.inputMediaType === 'url_image') &&
+            Boolean(s.mediaPath) &&
+            (s.sessionState === 'AWAITING_MEDIA_CHOICE' || s.sessionState === 'STUDIO_IMAGE_CHOICE')
+        );
+      const favs = listSoundFavorites(user.id);
+      const ttlMin = Math.max(1, Math.round(cfg.sessionTtlSeconds / 60));
+
+      if (existingImgSession) {
+        const prompt = await reply(sock, chatJid, formatStudioSourcePrompt(cfg, favs, ttlMin), msg);
+        sessionManager.updateMediaSession(existingImgSession.sessionId, {
+          sessionState: 'STUDIO_SOURCE_CHOICE',
+          studioStep: 'SOURCE_CHOICE',
+          selectedMode: 'sound_sticker_image',
+          promptMessageId: prompt?.key?.id || existingImgSession.promptMessageId,
+          refreshTtl: true,
+        });
+        return true;
+      }
+
+      sessionManager.cancelUserMediaSessions(senderJid, chatJid);
+      const settings = getStickerUserSettings(user.id);
+      const prompt = await reply(sock, chatJid, formatStudioEntryPrompt(cfg), msg);
+      sessionManager.createMediaSession({
+        userId: user.id,
+        userJid: senderJid,
+        chatJid,
+        promptMessageId: prompt?.key?.id || null,
+        inputMediaType: 'image',
+        sourcePlatform: 'whatsapp',
+        sessionState: 'STUDIO_IMAGE_CHOICE',
+        studioStep: 'IMAGE_CHOICE',
+        mediaPath: null,
+        cropMode: settings.preferredCrop,
+        qualityPreset: settings.preferredQuality,
+      });
+      return true;
+    }
+
+    case 'batch': {
+      sessionManager.cancelUserMediaSessions(senderJid, chatJid);
+      const settings = getStickerUserSettings(user.id);
+      const prompt = await reply(
+        sock,
+        chatJid,
+        `📦 *BATCH STICKER MODE*\n\nKirimkan gambar/foto satu per satu (maks *${appConfig.maxBatchItems}* gambar).\nKetik *selesai* atau *lanjut* jika semua gambar sudah terkirim, atau ketik *batal* untuk membatalkan.`,
+        msg
+      );
+      sessionManager.createMediaSession({
+        userId: user.id,
+        userJid: senderJid,
+        chatJid,
+        promptMessageId: prompt?.key?.id || null,
+        inputMediaType: 'image',
+        sourcePlatform: 'whatsapp',
+        sessionState: 'BATCH_COLLECTING',
+        mediaPath: null,
+        cropMode: settings.preferredCrop,
+        qualityPreset: settings.preferredQuality,
+        batchItems: [],
+      });
+      return true;
+    }
+
+    case 'selesai':
+    case 'lanjut': {
+      const batchSession = sessionManager.findBatchSession(senderJid, chatJid);
+      if (batchSession) {
+        if (batchSession.batchItems.length === 0) {
+          await reply(sock, chatJid, 'ℹ️ Belum ada gambar di antrean batch. Kirim foto dulu ya, atau ketik *batal*.', msg);
+          return true;
+        }
+        if (onBatchExecute) {
+          await onBatchExecute({ sock, msg, chatJid, senderJid, user, session: batchSession });
+        }
+        return true;
+      }
+
+      const studioSession = sessionManager.findStudioSession(senderJid, chatJid, null);
+      if (!studioSession) {
+        if (cmd === 'lanjut') {
+          await reply(sock, chatJid, 'ℹ️ Belum ada sesi Studio atau Batch yang siap dilanjutkan. Ketik *studio* atau kirim media dulu ya.', msg);
+          return true;
+        }
+        return false;
+      }
+
+      if (!studioSession.mediaPath) {
+        await reply(sock, chatJid, 'ℹ️ Kirim gambar terlebih dahulu ke sesi Studio ya.', msg);
+        return true;
+      }
+      if (!studioSession.audioPath) {
+        await reply(sock, chatJid, 'ℹ️ Audio Studio belum dipilih. Kirim file audio, voice note, video, atau link media dulu ya.', msg);
+        return true;
+      }
+      if (onStudioExecute) {
+        await onStudioExecute({ sock, msg, chatJid, senderJid, user, session: studioSession });
+      }
+      return true;
+    }
+
+    case 'preview': {
+      const studioSession = sessionManager.findStudioSession(senderJid, chatJid, null);
+      if (!studioSession) {
+        await reply(sock, chatJid, 'ℹ️ Mode preview tersedia saat kamu berada di *Image + Sound Studio*. Ketik *studio* atau kirim gambar dulu.', msg);
+        return true;
+      }
+      if (onStudioPreview) {
+        await onStudioPreview({ sock, msg, chatJid, senderJid, user, session: studioSession });
+      }
+      return true;
+    }
+
+    case 'audioedit': {
+      const action = parseAudioEditCommand(argsText, cfg.maxStickerDuration);
+      const customizable = sessionManager.findCustomizableSession(senderJid, chatJid, null);
+      const userSettings = getStickerUserSettings(user.id);
+
+      if (action.kind === 'error') {
+        await reply(sock, chatJid, `⚠️ ${action.error}`, msg);
+        return true;
+      }
+
+      if (action.kind === 'show_menu') {
+        const currentEdit = customizable
+          ? customizable.audioEditSettings
+          : {
+              ...DEFAULT_AUDIO_EDIT_SETTINGS,
+              volumePercent: userSettings.defaultVolumePercent,
+              normalize: userSettings.defaultNormalize,
+              loopToFit: userSettings.defaultLoopAudio,
+            };
+        await reply(
+          sock,
+          chatJid,
+          formatAudioEditMenu(
+            cfg,
+            currentEdit,
+            customizable?.cropMode || userSettings.preferredCrop,
+            customizable?.qualityPreset || userSettings.preferredQuality,
+            customizable?.durationSeconds
+          ),
+          msg
+        );
+        return true;
+      }
+
+      if (action.kind === 'reset') {
+        if (customizable) {
+          sessionManager.updateMediaSession(customizable.sessionId, {
+            audioEditSettings: { ...DEFAULT_AUDIO_EDIT_SETTINGS },
+            trimStart: null,
+            trimEnd: null,
+            refreshTtl: true,
+          });
+        } else {
+          updateStickerUserSettings(user.id, {
+            defaultVolumePercent: 100,
+            defaultNormalize: false,
+            defaultLoopAudio: false,
+          });
+        }
+        await reply(sock, chatJid, '🔄 Setelan Audio Editor dikembalikan ke default (100% vol, tanpa trim/loop/fade).', msg);
+        return true;
+      }
+
+      if (customizable) {
+        const nextEdit = {
+          ...customizable.audioEditSettings,
+          ...action.patch,
+        };
+        sessionManager.updateMediaSession(customizable.sessionId, {
+          audioEditSettings: nextEdit,
+          trimStart: nextEdit.trimStart,
+          trimEnd: nextEdit.trimEnd,
+          refreshTtl: true,
+        });
+        const readyNote =
+          customizable.sessionState === 'STUDIO_AUDIO_EDIT' || customizable.sessionState === 'STUDIO_PREVIEW'
+            ? '\nKetik *preview* untuk dengar/lihat pratinjau, atau *lanjut* untuk bikin stikernya!'
+            : '';
+        await reply(sock, chatJid, `🎛️ ${action.summary}.${readyNote}`, msg);
+      } else {
+        updateStickerUserSettings(user.id, {
+          defaultVolumePercent: action.patch.volumePercent ?? userSettings.defaultVolumePercent,
+          defaultNormalize: action.patch.normalize ?? userSettings.defaultNormalize,
+          defaultLoopAudio: action.patch.loopToFit ?? userSettings.defaultLoopAudio,
+        });
+        await reply(sock, chatJid, `🎛️ ${action.summary} (disimpan ke setelan default akunmu).`, msg);
+      }
+      return true;
+    }
+
+    case 'reset': {
+      const customizable = sessionManager.findCustomizableSession(senderJid, chatJid, null);
+      if (customizable) {
+        sessionManager.updateMediaSession(customizable.sessionId, {
+          audioEditSettings: { ...DEFAULT_AUDIO_EDIT_SETTINGS },
+          trimStart: null,
+          trimEnd: null,
+          cropMode: 'AUTO',
+          qualityPreset: 'BALANCED',
+          refreshTtl: true,
+        });
+        await reply(sock, chatJid, '🔄 Setelan audio, crop (AUTO), dan kualitas (BALANCED) pada sesi aktifmu sudah di-reset.', msg);
+        return true;
+      }
+      updateStickerUserSettings(user.id, {
+        preferredCrop: 'AUTO',
+        preferredQuality: 'BALANCED',
+        defaultVolumePercent: 100,
+        defaultNormalize: false,
+        defaultLoopAudio: false,
+      });
+      await reply(sock, chatJid, '🔄 Semua preferensi stiker dan audio kamu dikembalikan ke pengaturan default.', msg);
+      return true;
+    }
+
+    case 'soundfav': {
+      const active = sessionManager.findCustomizableSession(senderJid, chatJid, null);
+      if (!active) {
+        await reply(sock, chatJid, 'ℹ️ Kirim audio atau video di Studio dulu, lalu ketik *soundfav <nama>* untuk menyimpannya sebagai favorit.', msg);
+        return true;
+      }
+
+      let sourceBuffer: Buffer | null = null;
+      if (active.audioPath && fs.existsSync(active.audioPath)) {
+        sourceBuffer = fs.readFileSync(active.audioPath);
+      } else if (active.mediaPath && fs.existsSync(active.mediaPath) && active.hasOriginalAudio) {
+        try {
+          const extracted = await extractAudioFromVideo(fs.readFileSync(active.mediaPath), {
+            maxDurationSeconds: cfg.maxStickerDuration,
+          });
+          sourceBuffer = extracted.opusBuffer;
+        } catch {
+          sourceBuffer = null;
+        }
+      }
+
+      if (!sourceBuffer) {
+        await reply(sock, chatJid, 'ℹ️ Sesi aktif belum punya file audio yang siap disimpan. Kirim audionya dulu ya.', msg);
+        return true;
+      }
+
+      try {
+        const opusRes = await extractAudioFromVideo(sourceBuffer, {
+          maxDurationSeconds: cfg.maxStickerDuration,
+          audioEdit: active.audioEditSettings,
+        }).catch(async () => {
+          const probePath = resolveConfinedTempPath(`favchk_${Date.now()}.bin`);
+          fs.writeFileSync(probePath, sourceBuffer!);
+          try {
+            const p = await probeMediaStream(probePath);
+            return { opusBuffer: sourceBuffer!, durationSeconds: p.durationSeconds || 3 };
+          } finally {
+            try {
+              fs.unlinkSync(probePath);
+            } catch {
+              // ignore
+            }
+          }
+        });
+
+        const favName = argsText.trim() || `Sound ${new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })}`;
+        const saved = saveSoundFavorite({
+          userId: user.id,
+          name: favName,
+          opusBuffer: opusRes.opusBuffer,
+          durationSeconds: opusRes.durationSeconds,
+        });
+        if (!saved.ok) {
+          await reply(sock, chatJid, `⚠️ ${saved.error}`, msg);
+          return true;
+        }
+        await reply(
+          sock,
+          chatJid,
+          `⭐ Sound Favorite *${saved.favorite.name}* tersimpan (ID: *${saved.favorite.id}*, ${saved.favorite.durationSeconds.toFixed(1)}s).\nKetik *soundlist* untuk melihat daftar favoritmu.`,
+          msg
+        );
+      } catch (err) {
+        await reply(sock, chatJid, `❌ Gagal menyimpan Sound Favorite: ${err instanceof Error ? err.message : 'error'}`, msg);
+      }
+      return true;
+    }
+
+    case 'soundlist': {
+      const favs = listSoundFavorites(user.id);
+      if (favs.length === 0) {
+        await reply(
+          sock,
+          chatJid,
+          'ℹ️ Kamu belum punya Sound Favorite tersimpan. Saat sedang membuat Sound Sticker atau di *studio*, ketik *soundfav <nama>* untuk menyimpan audionya.',
+          msg
+        );
+        return true;
+      }
+      const lines = favs.map(
+        (f, i) =>
+          `${i + 1}. *${f.name}* (${f.id})\n   Durasi: ${f.durationSeconds.toFixed(1)}s · Ukuran: ${Math.max(1, Math.round(f.sizeBytes / 1024))} KB`
+      );
+      await reply(
+        sock,
+        chatJid,
+        `⭐ *SOUND FAVORITE KAMU (${favs.length})*\n\n${lines.join('\n\n')}\n\nGunakan *fav <nomor>* di Studio untuk pakai ulang, atau *sounddelete <id/nama>* untuk hapus.`,
+        msg
+      );
+      return true;
+    }
+
+    case 'sounddelete': {
+      if (!argsText) {
+        await reply(sock, chatJid, 'Format: *sounddelete <nomor/nama/id>* (lihat daftar dengan *soundlist*).', msg);
+        return true;
+      }
+      const removed = deleteSoundFavorite(user.id, argsText);
+      await reply(
+        sock,
+        chatJid,
+        removed
+          ? `🗑️ Sound Favorite *${removed.name}* (${removed.id}) telah dihapus.`
+          : `ℹ️ Sound Favorite "${argsText}" tidak ditemukan.`,
+        msg
+      );
+      return true;
+    }
+
+    case 'video': {
+      await reply(
+        sock,
+        chatJid,
+        `🎬 Silakan kirim *video* langsung ke chat ini (maks ${cfg.maxVideoSizeMb} MB). Nanti kamu bisa pilih Animated, Sound Asli, Ganti Audio, Loop Audio, atau Mix Audio!`,
+        msg
+      );
+      return true;
+    }
+
+    case 'image': {
+      await reply(
+        sock,
+        chatJid,
+        `🖼️ Silakan kirim *gambar/foto* langsung ke chat ini, atau ketik *studio* untuk masuk ke *Image + Sound Studio*!`,
+        msg
+      );
       return true;
     }
 
     case 'stiker':
     case 'sticker': {
       const text =
-        `*Panduan Membuat Stiker*\n\n` +
-        `1. *Kirim Gambar/Foto*: Kamu bisa pilih *Static Sticker* atau *Sound Sticker*.\n` +
-        `2. *Kirim Video*: Kamu bisa pilih *Animated Sticker*, *Sound Sticker* (suara asli), atau *Sound Sticker + Audio Baru* (maks ${cfg.maxStickerDuration} detik).\n` +
-        `3. *Kirim Link Publik*: Saat ini mendukung link *TikTok* dan *Direct Video/Image URL*.\n\n` +
-        `Tips: Gunakan *potong 00:02-00:05*, *crop fill*, atau *kualitas high* sebelum memilih mode!`;
+        `*Panduan Membuat Stiker v${appConfig.appVersion}*\n\n` +
+        `1. *Kirim Gambar/Foto*: Pilih *Stiker biasa*, *Stiker + Sound* langsung, atau *Image + Sound Studio*.\n` +
+        `2. *Kirim Video*: Pilih *Animated Sticker*, *Sound Sticker* (asli), *Ganti Audio*, *Loop Audio Asli*, atau *Mix Audio* (maks ${cfg.maxStickerDuration} detik).\n` +
+        `3. *Kirim Link Publik*: Mendukung *TikTok*, *Reddit*, *Direct Video/Image/Audio URL*, dan halaman publik ber-OpenGraph.\n\n` +
+        `Tips: Gunakan *studio*, *batch*, *audioedit*, *potong 00:02-00:05*, *crop circular*, atau *kualitas high*!`;
       await reply(sock, chatJid, text, msg);
       return true;
     }
@@ -121,11 +523,10 @@ export async function handleBotCommand(params: {
             ? 'Mode fallback manual aktif (stiker + audio terpisah).'
             : compat.notes;
       const text =
-        `*Panduan Membuat Sound Sticker*\n\n` +
-        `• *Video Bersuara*: Kirim video lalu balas angka *2* untuk pakai suara asli video, atau balas *3* untuk mengganti suaranya dengan audio baru.\n` +
-        `• *Video Tanpa Suara*: Kirim video lalu balas *3* untuk menambahkan audio baru.\n` +
-        `• *Gambar + Audio*: Kirim gambar lalu balas *2*, setelah itu kirim audio atau voice note.\n` +
-        `• *Link TikTok Publik*: Kirim link TikTok lalu pilih *Sound Sticker*.\n\n` +
+        `*Panduan Membuat Sound Sticker v${appConfig.appVersion}*\n\n` +
+        `• *Video 5 Mode*: Kirim video lalu balas *2* (suara asli), *3* (ganti audio), *4* (loop audio asli), atau *5* (mix audio).\n` +
+        `• *Image + Sound Studio*: Ketik *studio* atau kirim gambar → gabungkan foto dengan file audio, voice note, video, link, atau *Sound Favorite*!\n` +
+        `• *Audio Editor*: Atur *trim*, *volume*, *loop*, *normalize*, dan *fade* via *audioedit*.\n\n` +
         `_${modeNote}_`;
       await reply(sock, chatJid, text, msg);
       return true;
@@ -151,16 +552,22 @@ export async function handleBotCommand(params: {
         await reply(
           sock,
           chatJid,
-          'ℹ️ Kamu tidak memiliki sesi media yang sedang aktif saat ini. Kirim video, gambar, atau link untuk memulai.',
+          'ℹ️ Kamu tidak memiliki sesi media yang sedang aktif saat ini. Kirim video, gambar, link, atau ketik *studio*.',
           msg
         );
         return true;
       }
       const stateLabels: Record<string, string> = {
         MEDIA_RECEIVED: 'Media diterima',
-        AWAITING_MEDIA_CHOICE: 'Menunggu pilihan (1/2/3)',
+        AWAITING_MEDIA_CHOICE: 'Menunggu pilihan mode',
         AWAITING_AUDIO: 'Menunggu file audio / voice note',
         AWAITING_FINAL_CONFIRMATION: 'Menunggu konfirmasi akhir',
+        STUDIO_IMAGE_CHOICE: 'Studio — Menunggu pilihan foto/gambar',
+        STUDIO_SOURCE_CHOICE: 'Studio — Menunggu pilihan sumber sound',
+        STUDIO_AWAITING_MEDIA: 'Studio — Menunggu kiriman audio/video/link',
+        STUDIO_AUDIO_EDIT: 'Studio — Audio Editor (ketik preview/lanjut)',
+        STUDIO_PREVIEW: 'Studio — Konfirmasi Preview (balas 1-4 / lanjut)',
+        BATCH_COLLECTING: 'Batch Mode — Mengumpulkan gambar (ketik selesai)',
         QUEUED: 'Dalam antrean',
         PROCESSING: 'Sedang memproses media',
         UPLOADING: 'Mengunggah stiker & audio',
@@ -184,7 +591,7 @@ export async function handleBotCommand(params: {
         await reply(
           sock,
           chatJid,
-          'Kamu belum memiliki riwayat pembuatan stiker. Kirim gambar, video, atau link TikTok untuk mencoba!',
+          'Kamu belum memiliki riwayat pembuatan stiker. Kirim gambar, video, link, atau ketik *studio* untuk mencoba!',
           msg
         );
         return true;
@@ -234,24 +641,37 @@ export async function handleBotCommand(params: {
         await reply(
           sock,
           chatJid,
-          'ℹ️ Belum ada video aktif yang siap dipotong. Kirim video terlebih dahulu, lalu ketik *potong 00:02-00:05* sebelum memilih hasil stiker.',
+          'ℹ️ Belum ada video atau audio Studio yang siap dipotong. Kirim media dulu, lalu ketik *potong 00:02-00:05*.',
           msg
         );
         return true;
       }
-      if (targetSession.inputMediaType === 'image' || targetSession.inputMediaType === 'url_image') {
-        await reply(sock, chatJid, 'ℹ️ Pemotongan durasi hanya berlaku untuk input video.', msg);
+      const isStudioAudio =
+        targetSession.sessionState === 'STUDIO_AUDIO_EDIT' ||
+        targetSession.sessionState === 'STUDIO_PREVIEW' ||
+        targetSession.sessionState === 'STUDIO_AWAITING_MEDIA';
+
+      if (!isStudioAudio && (targetSession.inputMediaType === 'image' || targetSession.inputMediaType === 'url_image')) {
+        await reply(sock, chatJid, 'ℹ️ Untuk gambar tanpa suara, masuk ke *studio* atau pilih Sound Sticker dulu sebelum memotong audio.', msg);
         return true;
       }
+
       sessionManager.updateMediaSession(targetSession.sessionId, {
         trimStart: parsedTrim.startSeconds,
         trimEnd: parsedTrim.endSeconds,
+        audioEditSettings: {
+          ...targetSession.audioEditSettings,
+          trimStart: parsedTrim.startSeconds,
+          trimEnd: parsedTrim.endSeconds,
+        },
         refreshTtl: true,
       });
       await reply(
         sock,
         chatJid,
-        `✂️ Potongan video diatur ke *${parsedTrim.formatted}* (${(parsedTrim.endSeconds - parsedTrim.startSeconds).toFixed(1)} detik).\nSekarang balas angka *1*, *2*, atau *3* untuk melanjutkan proses!`,
+        isStudioAudio
+          ? `✂️ Potongan audio Studio diatur ke *${parsedTrim.formatted}* (${(parsedTrim.endSeconds - parsedTrim.startSeconds).toFixed(1)} detik).\nKetik *preview* untuk pratinjau atau *lanjut* untuk membuat stiker!`
+          : `✂️ Potongan video diatur ke *${parsedTrim.formatted}* (${(parsedTrim.endSeconds - parsedTrim.startSeconds).toFixed(1)} detik).\nSekarang balas angka *1* sampai *5* untuk melanjutkan proses!`,
         msg
       );
       return true;
@@ -263,7 +683,7 @@ export async function handleBotCommand(params: {
         await reply(
           sock,
           chatJid,
-          'Format: *crop <fit|fill|center>*\n• *fit* — Gambar/video utuh dengan ruang transparan\n• *fill* — Penuh satu kotak stiker 512×512\n• *center* — Potong tepat di bagian tengah',
+          'Format: *crop <auto|fit|fill|center|circular>*\n• *auto* — Pintar mengikuti rasio media\n• *fit* — Utuh dengan ruang transparan\n• *fill* — Penuh satu kotak stiker 512×512\n• *center* — Potong simetris di tengah\n• *circular* — Bentuk stiker bulat',
           msg
         );
         return true;
@@ -329,6 +749,7 @@ export async function handleBotCommand(params: {
         `• WhatsApp: ${waStatus.connectionState.toUpperCase()}\n` +
         `• Media Engine: ${mediaCaps.ffmpegAvailable && mediaCaps.libopus ? 'Siap (FFmpeg + Opus + Sharp)' : 'Terbatas'}\n` +
         `• Sound Sticker: ${soundLabel}\n` +
+        `• Studio Image+Sound: ${cfg.studioEnabled ? 'Aktif' : 'Nonaktif'}\n` +
         `• Proses Aktif: ${sessionManager.getProcessingCount()}\n` +
         `• Setelanmu: Crop ${settings.preferredCrop} · Kualitas ${settings.preferredQuality}\n` +
         `• Uptime: ${mins}m ${secs}s · Versi v${appConfig.appVersion}`;
@@ -355,17 +776,16 @@ export async function handleBotCommand(params: {
         `*Panduan Lengkap ${cfg.botName} v${appConfig.appVersion}*\n\n` +
         `Semua perintah di bawah bisa dikirim *dengan atau tanpa* tanda seru (*!*) atau titik (*.*):\n\n` +
         `• *menu* — Menu utama bot\n` +
-        `• *stiker* — Panduan stiker gambar/video/link\n` +
-        `• *sound* — Panduan sound sticker & ganti audio\n` +
-        `• *potong <awal-akhir>* — Potong durasi video (cth: potong 00:02-00:05)\n` +
-        `• *crop <fit|fill|center>* — Mode pemotongan frame\n` +
+        `• *studio* — Image + Sound Studio 6 langkah\n` +
+        `• *batch* — Mode banyak gambar sekaligus (*selesai* untuk proses)\n` +
+        `• *audioedit* — Trim, volume, loop, normalize, fade\n` +
+        `• *soundfav <nama>* / *soundlist* / *sounddelete* — Sound favorit\n` +
+        `• *potong <awal-akhir>* — Potong durasi video/audio\n` +
+        `• *crop <auto|fit|fill|center|circular>* — Framing stiker\n` +
         `• *kualitas <small|balanced|high>* — Preset kualitas stiker\n` +
-        `• *progress* — Cek status sesi aktif\n` +
-        `• *riwayat* — Lihat 5 proses terakhir\n` +
-        `• *ulangi* — Ulangi proses gagal terakhir\n` +
-        `• *batal* — Batalkan sesi aktif\n` +
-        `• *bug [keluhan]* — Laporkan kendala\n` +
-        `• *myreports* — Cek laporan bug milikmu\n` +
+        `• *preview* / *lanjut* / *reset* — Kontrol Studio\n` +
+        `• *progress* / *riwayat* / *ulangi* / *batal* — Manajemen proses\n` +
+        `• *bug [keluhan]* / *myreports* — Lapor kendala\n` +
         `• *startinfo* / *stopinfo* — Atur pengumuman bot\n` +
         `• *!admin* — Menu khusus administrator`;
       await reply(sock, chatJid, text, msg);
@@ -544,7 +964,7 @@ export async function handleBotCommand(params: {
         );
       }
       if (hasPerm('VIEW_STATISTICS')) {
-        sections.push(`*STATISTICS*\n• !stats\n• !topuser`);
+        sections.push(`*STATISTICS & STUDIO*\n• !stats\n• !topuser\n• !studioinfo\n• !storageinfo`);
       }
       if (hasPerm('SEND_BROADCAST')) {
         sections.push(`*ANNOUNCEMENT*\n• !broadcast [pesan]\n• !broadcaststats\n• !broadcastpreview\n• !broadcastcancel\n• !broadcasthelp`);
@@ -559,7 +979,7 @@ export async function handleBotCommand(params: {
       }
       if (hasPerm('MANAGE_BOT_CONFIG') || hasPerm('MANAGE_WELCOME')) {
         sections.push(
-          `*BOT CONFIGURATION*\n• !config\n• !setname [nama]\n• !setwelcome [pesan]\n• !setdescription [desc]\n• !setfooter [teks]\n• !setlanguage [id/en]\n• !resetwelcome`
+          `*BOT & STUDIO CONFIG*\n• !config\n• !studiotoggle [on/off]\n• !toggleprovider [id] [on/off]\n• !setname [nama]\n• !setwelcome [pesan]\n• !setdescription [desc]\n• !setfooter [teks]\n• !setlanguage [id/en]\n• !resetwelcome`
         );
       }
       if (admin.role === 'OWNER') {
@@ -701,7 +1121,7 @@ export async function handleBotCommand(params: {
       await reply(
         sock,
         chatJid,
-        `*Konfigurasi Bot v${appConfig.appVersion}*\n• Nama: ${cfg.botName}\n• Bahasa: ${cfg.language}\n• Konfirmasi Media: ${cfg.mediaConfirmationEnabled ? 'ON' : 'OFF'}\n• Sound Stickers Native: ${cfg.soundStickersEnabled ? 'ON' : 'OFF'}\n• Fallback Manual: ${cfg.soundStickerAllowFallback ? 'ON' : 'OFF (Strict Native)'}\n• Batas Concurrent/User: ${cfg.maxConcurrentJobsPerUser} · Cooldown: ${cfg.cooldownSeconds}s\n• Timeout Sesi: ${Math.round(cfg.sessionTtlSeconds / 60)} menit\n• Maintenance: ${cfg.maintenanceMode ? 'ON' : 'OFF'}`,
+        `*Konfigurasi Bot v${appConfig.appVersion}*\n• Nama: ${cfg.botName}\n• Bahasa: ${cfg.language}\n• Image + Sound Studio: ${cfg.studioEnabled ? 'ON' : 'OFF'}\n• Konfirmasi Media: ${cfg.mediaConfirmationEnabled ? 'ON' : 'OFF'}\n• Sound Stickers Native: ${cfg.soundStickersEnabled ? 'ON' : 'OFF'}\n• Fallback Manual: ${cfg.soundStickerAllowFallback ? 'ON' : 'OFF (Strict Native)'}\n• Audio Default: Vol ${cfg.defaultAudioVolume}% · Normalize ${cfg.defaultAudioNormalize ? 'ON' : 'OFF'} · Loop ${cfg.defaultAudioLoop ? 'ON' : 'OFF'}\n• Batas Concurrent/User: ${cfg.maxConcurrentJobsPerUser} · Cooldown: ${cfg.cooldownSeconds}s\n• Timeout Sesi: ${Math.round(cfg.sessionTtlSeconds / 60)} menit\n• Maintenance: ${cfg.maintenanceMode ? 'ON' : 'OFF'}`,
         msg
       );
       return true;
@@ -1158,6 +1578,130 @@ export async function handleBotCommand(params: {
         `• WA Web Compat: ${center.state.compatibilityStatus} (${center.state.waWebVersion || '-'})\n` +
         `• Policy: ${center.state.policySummary}\n\n` +
         formatCompactHealthSummary(health, true);
+      await reply(sock, chatJid, text, msg);
+      return true;
+    }
+
+    case 'studiotoggle': {
+      if (!(await checkPerm('MANAGE_BOT_CONFIG', 'CMD_STUDIO_TOGGLE'))) return true;
+      const arg = argsText.toLowerCase();
+      let nextEnabled = !cfg.studioEnabled;
+      if (arg === 'on' || arg === '1' || arg === 'enable' || arg === 'aktif') {
+        nextEnabled = true;
+      } else if (arg === 'off' || arg === '0' || arg === 'disable' || arg === 'nonaktif') {
+        nextEnabled = false;
+      } else if (arg && arg !== 'toggle') {
+        await reply(sock, chatJid, 'Format: *!studiotoggle [on/off]*', msg);
+        return true;
+      }
+      const next = updateBotConfig({ studioEnabled: nextEnabled });
+      recordAuditLog({
+        actorJid: senderJid,
+        actorPhone: user.phone,
+        action: 'STUDIO_TOGGLE',
+        target: 'studio_enabled',
+        result: 'SUCCESS',
+        details: `studioEnabled=${next.studioEnabled}`,
+      });
+      await reply(
+        sock,
+        chatJid,
+        `✅ *Image + Sound Studio* sekarang *${next.studioEnabled ? 'AKTIF (ON)' : 'NONAKTIF (OFF)'}*.`,
+        msg
+      );
+      return true;
+    }
+
+    case 'studioinfo': {
+      if (!(await checkPerm('VIEW_STATISTICS', 'CMD_STUDIO_INFO'))) return true;
+      const [metrics, health] = await Promise.all([
+        Promise.resolve(getStudioJobMetrics()),
+        getSystemHealthSnapshot(),
+      ]);
+      const sessions = sessionManager.getSessionsSummary();
+      const favCount = countAllSoundFavorites();
+      const text =
+        `*STUDIO MONITOR SUMMARY (v${appConfig.appVersion})*\n` +
+        `• Studio Status: ${cfg.studioEnabled ? 'ON' : 'OFF'}\n` +
+        `• Image + Sound Jobs: ${metrics.imagePlusSoundSuccess}/${metrics.imagePlusSoundTotal} sukses\n` +
+        `• Video + Sound Jobs: ${metrics.videoPlusSoundTotal}\n` +
+        `• Native Field-134 Sukses: ${metrics.nativeSoundStickerSuccess} · Gagal: ${metrics.failedJobsTotal}\n` +
+        `• Rata-rata Proses: ${metrics.averageProcessingMs}ms\n` +
+        `• Sesi Aktif: ${sessions.totalActive} (Studio: ${sessions.activeStudioTotal}, Awaiting Audio: ${sessions.awaitingAudio}, Batch: ${sessions.activeBatchTotal})\n` +
+        `• Workers: ${health.processing.activeWorkers}/${health.processing.maxWorkers} aktif · Queue: ${health.processing.queuedJobs}/${health.processing.maxQueueSize}\n` +
+        `• Sound Favorites Tersimpan: ${favCount}\n` +
+        `• Media Engine: ${health.mediaEngine.ffmpegAvailable && health.mediaEngine.libopus && health.mediaEngine.sharpAvailable ? 'FFmpeg + Opus + Sharp Ready' : 'Degraded'}`;
+      await reply(sock, chatJid, text, msg);
+      return true;
+    }
+
+    case 'toggleprovider': {
+      if (!(await checkPerm('MANAGE_BOT_CONFIG', 'CMD_TOGGLE_PROVIDER'))) return true;
+      const [rawId, rawState] = argsText.split(/\s+/, 2);
+      if (!rawId) {
+        const list = providerRegistry
+          .listProviderStatuses()
+          .map((p) => `• *${p.provider}* (${p.enabled ? 'ON' : 'OFF'}) — ${p.capability}`)
+          .join('\n');
+        await reply(
+          sock,
+          chatJid,
+          `Format: *!toggleprovider <id> [on/off]*\n\n*Provider tersedia:*\n${list}`,
+          msg
+        );
+        return true;
+      }
+      const providerId = rawId.toLowerCase() as PlatformProviderId;
+      const current = providerRegistry.getProviderStatus(providerId);
+      if (!current) {
+        await reply(sock, chatJid, `❌ Provider *${rawId}* tidak ditemukan.`, msg);
+        return true;
+      }
+      let nextEnabled = !current.enabled;
+      const stateLower = (rawState || '').toLowerCase();
+      if (stateLower === 'on' || stateLower === '1' || stateLower === 'enable') {
+        nextEnabled = true;
+      } else if (stateLower === 'off' || stateLower === '0' || stateLower === 'disable') {
+        nextEnabled = false;
+      }
+      const updated = providerRegistry.setProviderEnabled(providerId, nextEnabled);
+      recordAuditLog({
+        actorJid: senderJid,
+        actorPhone: user.phone,
+        action: 'CMD_TOGGLE_PROVIDER',
+        target: providerId,
+        result: updated ? 'SUCCESS' : 'FAILED',
+        details: `enabled=${updated?.enabled}`,
+      });
+      await reply(
+        sock,
+        chatJid,
+        updated
+          ? `✅ Provider *${updated.displayName}* (${updated.provider}) sekarang *${updated.enabled ? 'ON' : 'OFF'}*.`
+          : `❌ Gagal memperbarui provider.`,
+        msg
+      );
+      return true;
+    }
+
+    case 'storageinfo': {
+      if (!(await checkPerm('VIEW_STATISTICS', 'CMD_STORAGE_INFO'))) return true;
+      const health = await getSystemHealthSnapshot();
+      const previewsBytes = getDirSizeBytes(appConfig.stickerPreviewDir);
+      const favoritesBytes = getDirSizeBytes(appConfig.favoritesDir);
+      const tempBytes = getDirSizeBytes(appConfig.tempDir);
+      const retryBytes = getDirSizeBytes(appConfig.retryMediaDir);
+      const favCount = countAllSoundFavorites();
+      const kb = (b: number) => `${(b / 1024).toFixed(1)} KB`;
+      const text =
+        `*STORAGE & PERSISTENCE INFO*\n` +
+        `• Data Dir: ${path.resolve(appConfig.dataDir)}\n` +
+        `• SQLite DB: ${kb(health.database.dbSizeBytes)} (${health.database.integrityOk ? 'Integrity OK' : 'Check Needed'})\n` +
+        `• Previews: ${kb(previewsBytes)}\n` +
+        `• Sound Favorites (${favCount}): ${kb(favoritesBytes)}\n` +
+        `• Retry Media Store: ${kb(retryBytes)}\n` +
+        `• Temp Folder (${health.mediaEngine.tempFileCount} files): ${kb(tempBytes)}\n` +
+        `• Disk Tersedia: ${health.mediaEngine.diskFreeMb != null ? `${health.mediaEngine.diskFreeMb} MB` : '-'}`;
       await reply(sock, chatJid, text, msg);
       return true;
     }

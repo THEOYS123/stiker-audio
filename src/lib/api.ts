@@ -17,6 +17,7 @@ import type {
   SessionState,
   SoundStickerCompatibility,
   StickerJobRecord,
+  StudioMonitorData,
   SystemHealthSnapshot,
   SystemUpdateState,
   UpdateHistoryRecord,
@@ -81,6 +82,18 @@ export const api = {
     requestJson<{ telemetry: NativeSoundStickerTelemetry; compatibility: SoundStickerCompatibility }>(
       '/api/sound-sticker/test',
       { method: 'POST' },
+      token
+    ),
+
+  getStudioMonitor: (token: string) => requestJson<StudioMonitorData>('/api/studio/monitor', {}, token),
+
+  toggleStudio: (token: string, enabled?: boolean) =>
+    requestJson<{ studioEnabled: boolean; config: BotConfig }>(
+      '/api/studio/toggle',
+      {
+        method: 'POST',
+        body: JSON.stringify(typeof enabled === 'boolean' ? { enabled } : {}),
+      },
       token
     ),
 

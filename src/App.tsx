@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   Bug,
+  Disc3,
   Layers,
   LayoutDashboard,
   LogOut,
@@ -20,15 +21,17 @@ import { BugsPanel } from './components/BugsPanel';
 import { OperationsPanel } from './components/OperationsPanel';
 import { OverviewPanel } from './components/OverviewPanel';
 import { SettingsPanel } from './components/SettingsPanel';
+import { StudioMonitorPanel } from './components/StudioMonitorPanel';
 import { UpdateCenterPanel } from './components/UpdateCenterPanel';
 import { UsersPanel } from './components/UsersPanel';
 import { ApiError, api } from './lib/api';
 import type { DashboardOverview, StickerJobRecord } from './shared/types';
 
-type TabId = 'overview' | 'operations' | 'updates' | 'users' | 'admins' | 'broadcasts' | 'bugs' | 'settings';
+type TabId = 'overview' | 'studio' | 'operations' | 'updates' | 'users' | 'admins' | 'broadcasts' | 'bugs' | 'settings';
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; icon: React.FC<{ className?: string }> }> = [
   { id: 'overview', label: 'Overview & Pairing', icon: LayoutDashboard },
+  { id: 'studio', label: 'Studio Monitor', icon: Disc3 },
   { id: 'operations', label: 'Sessions & Providers', icon: Layers },
   { id: 'updates', label: 'Updates & Health', icon: Activity },
   { id: 'users', label: 'User Management', icon: Users },
@@ -247,6 +250,7 @@ export function App() {
             <div className="py-16 text-center text-sm text-slate-400">Memuat ringkasan sistem...</div>
           )}
 
+          {activeTab === 'studio' && <StudioMonitorPanel token={token} onRefreshOverview={loadDashboard} />}
           {activeTab === 'operations' && <OperationsPanel token={token} />}
           {activeTab === 'updates' && <UpdateCenterPanel token={token} onRefreshOverview={loadDashboard} />}
           {activeTab === 'users' && <UsersPanel token={token} />}

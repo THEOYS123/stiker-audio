@@ -4,13 +4,17 @@ import path from 'node:path';
 import { appConfig } from '../config';
 import { getDb } from '../db/database';
 import type {
+  AudioEditSettings,
   AudioSourceMode,
+  BatchItem,
   CropMode,
   MediaSessionRecord,
   QualityPreset,
   SessionInputMediaType,
   SessionSelectedMode,
   SessionState,
+  StudioStep,
+  VideoAudioBehavior,
 } from '../../shared/types';
 import { getBotConfig } from './configService';
 import { lookupMappingInDb } from '../bot/senderIdentity';
@@ -39,18 +43,102 @@ export interface UserSession {
   abortController?: AbortController;
 }
 
-const ACTIVE_MEDIA_STATES: SessionState[] = [
+export const DEFAULT_AUDIO_EDIT_SETTINGS: AudioEditSettings = {
+  trimStart: null,
+  trimEnd: null,
+  loopToFit: false,
+  volumePercent: 100,
+  normalize: false,
+  fadeInSeconds: 0,
+  fadeOutSeconds: 0,
+};
+
+export const ACTIVE_MEDIA_STATES: SessionState[] = [
   'MEDIA_RECEIVED',
   'AWAITING_MEDIA_CHOICE',
   'AWAITING_AUDIO',
   'AWAITING_FINAL_CONFIRMATION',
+  'STUDIO_IMAGE_CHOICE',
+  'STUDIO_SOURCE_CHOICE',
+  'STUDIO_AWAITING_MEDIA',
+  'STUDIO_AUDIO_EDIT',
+  'STUDIO_PREVIEW',
+  'BATCH_COLLECTING',
   'QUEUED',
   'PROCESSING',
   'UPLOADING',
   'SENDING',
 ];
 
+const WAITING_EXPIRABLE_STATES: SessionState[] = [
+  'MEDIA_RECEIVED',
+  'AWAITING_MEDIA_CHOICE',
+  'AWAITING_AUDIO',
+  'AWAITING_FINAL_CONFIRMATION',
+  'STUDIO_IMAGE_CHOICE',
+  'STUDIO_SOURCE_CHOICE',
+  'STUDIO_AWAITING_MEDIA',
+  'STUDIO_AUDIO_EDIT',
+  'STUDIO_PREVIEW',
+  'BATCH_COLLECTING',
+];
+
+const WAITING_SQL_PLACEHOLDERS = WAITING_EXPIRABLE_STATES.map((s) => `'${s}'`).join(', ');
+const ACTIVE_SQL_PLACEHOLDERS = ACTIVE_MEDIA_STATES.map((s) => `'${s}'`).join(', ');
+
+function parseAudioEditJson(raw: unknown): AudioEditSettings {
+  if (!raw || typeof raw !== 'string') {
+    return { ...DEFAULT_AUDIO_EDIT_SETTINGS };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<AudioEditSettings>;
+    return {
+      trimStart: typeof parsed.trimStart === 'number' && Number.isFinite(parsed.trimStart) ? parsed.trimStart : null,
+      trimEnd: typeof parsed.trimEnd === 'number' && Number.isFinite(parsed.trimEnd) ? parsed.trimEnd : null,
+      loopToFit: Boolean(parsed.loopToFit),
+      volumePercent:
+        typeof parsed.volumePercent === 'number' && Number.isFinite(parsed.volumePercent)
+          ? Math.min(300, Math.max(20, parsed.volumePercent))
+          : 100,
+      normalize: Boolean(parsed.normalize),
+      fadeInSeconds:
+        typeof parsed.fadeInSeconds === 'number' && Number.isFinite(parsed.fadeInSeconds)
+          ? Math.min(3, Math.max(0, parsed.fadeInSeconds))
+          : 0,
+      fadeOutSeconds:
+        typeof parsed.fadeOutSeconds === 'number' && Number.isFinite(parsed.fadeOutSeconds)
+          ? Math.min(3, Math.max(0, parsed.fadeOutSeconds))
+          : 0,
+    };
+  } catch {
+    return { ...DEFAULT_AUDIO_EDIT_SETTINGS };
+  }
+}
+
+function parseBatchItemsJson(raw: unknown): BatchItem[] {
+  if (!raw || typeof raw !== 'string') return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is BatchItem =>
+        Boolean(item) && typeof item.mediaPath === 'string' && typeof item.index === 'number'
+    );
+  } catch {
+    return [];
+  }
+}
+
+function parseCropModeSafe(raw: unknown): CropMode {
+  const val = String(raw || '').toUpperCase();
+  if (val === 'FIT' || val === 'FILL' || val === 'CENTER' || val === 'CIRCULAR' || val === 'AUTO') {
+    return val;
+  }
+  return 'AUTO';
+}
+
 function mapSessionRow(r: Record<string, unknown>): MediaSessionRecord {
+  const audioEditSettings = parseAudioEditJson(r.audio_edit_settings_json);
   return {
     sessionId: String(r.session_id),
     userId: String(r.user_id),
@@ -65,14 +153,18 @@ function mapSessionRow(r: Record<string, unknown>): MediaSessionRecord {
     sourceUrl: r.source_url ? String(r.source_url) : null,
     sessionState: r.session_state as SessionState,
     selectedMode: r.selected_mode ? (String(r.selected_mode) as SessionSelectedMode) : null,
+    studioStep: r.studio_step ? (String(r.studio_step) as StudioStep) : null,
+    audioEditSettings,
+    videoAudioBehavior: r.video_audio_behavior ? (String(r.video_audio_behavior) as VideoAudioBehavior) : null,
+    batchItems: parseBatchItemsJson(r.batch_items_json),
     mediaPath: r.media_path ? String(r.media_path) : null,
     audioPath: r.audio_path ? String(r.audio_path) : null,
     audioSource: (r.audio_source as AudioSourceMode) || 'none',
     replacementEnabled: Boolean(r.replacement_enabled),
     hasOriginalAudio: Boolean(r.has_original_audio),
-    trimStart: r.trim_start != null ? Number(r.trim_start) : null,
-    trimEnd: r.trim_end != null ? Number(r.trim_end) : null,
-    cropMode: (r.crop_mode as CropMode) || 'FIT',
+    trimStart: r.trim_start != null ? Number(r.trim_start) : audioEditSettings.trimStart,
+    trimEnd: r.trim_end != null ? Number(r.trim_end) : audioEditSettings.trimEnd,
+    cropMode: parseCropModeSafe(r.crop_mode),
     qualityPreset: (r.quality_preset as QualityPreset) || 'BALANCED',
     jobId: r.job_id ? String(r.job_id) : null,
     mediaSize: r.media_size != null ? Number(r.media_size) : null,
@@ -105,7 +197,8 @@ class SessionManager {
     const resolvedTarget = path.resolve(filePath);
     const allowedRoots = [path.resolve(appConfig.tempDir), path.resolve(appConfig.dataDir)];
     const isAllowed = allowedRoots.some((root) => resolvedTarget.startsWith(root + path.sep));
-    if (isAllowed && fs.existsSync(resolvedTarget)) {
+    const isFavorite = resolvedTarget.startsWith(path.resolve(appConfig.favoritesDir) + path.sep);
+    if (isAllowed && !isFavorite && fs.existsSync(resolvedTarget)) {
       try {
         fs.unlinkSync(resolvedTarget);
       } catch {
@@ -114,49 +207,64 @@ class SessionManager {
     }
   }
 
+  private cleanupSessionTempFiles(row: {
+    media_path?: string | null;
+    audio_path?: string | null;
+    batch_items_json?: unknown;
+  }): void {
+    this.safeRemoveFile(row.media_path);
+    this.safeRemoveFile(row.audio_path);
+    for (const item of parseBatchItemsJson(row.batch_items_json)) {
+      this.safeRemoveFile(item.mediaPath);
+    }
+  }
+
   /**
    * Ensures persistent sessions survive server restarts cleanly:
-   * - Active mid-flight jobs interrupted by a crash/redeploy become FAILED (or recoverable)
-   * - Active AWAITING_MEDIA_CHOICE & AWAITING_AUDIO sessions whose TTL hasn't expired and whose media exists remain valid!
+   * - Active mid-flight jobs interrupted by a crash/redeploy become FAILED
+   * - Active waiting sessions (including Studio & Batch) whose TTL hasn't expired remain valid
    */
   recoverSessionsOnStartup(): { recovered: number; expired: number; interrupted: number } {
     const db = getDb();
     const nowIso = new Date().toISOString();
 
-    // Interrupt mid-flight sessions from previous process
     const interruptedRes = db
       .prepare(
         "UPDATE media_sessions SET session_state = 'FAILED', updated_at = ? WHERE session_state IN ('QUEUED', 'PROCESSING', 'UPLOADING', 'SENDING')"
       )
       .run(nowIso);
 
-    // Expire overdue sessions
     const overdue = db
       .prepare(
-        "SELECT session_id, media_path, audio_path FROM media_sessions WHERE expires_at <= ? AND session_state IN ('MEDIA_RECEIVED', 'AWAITING_MEDIA_CHOICE', 'AWAITING_AUDIO', 'AWAITING_FINAL_CONFIRMATION')"
+        `SELECT session_id, media_path, audio_path, batch_items_json FROM media_sessions WHERE expires_at <= ? AND session_state IN (${WAITING_SQL_PLACEHOLDERS})`
       )
-      .all(nowIso) as Array<{ session_id: string; media_path: string | null; audio_path: string | null }>;
+      .all(nowIso) as Array<{
+      session_id: string;
+      media_path: string | null;
+      audio_path: string | null;
+      batch_items_json: string | null;
+    }>;
 
     for (const row of overdue) {
-      this.safeRemoveFile(row.media_path);
-      this.safeRemoveFile(row.audio_path);
+      this.cleanupSessionTempFiles(row);
       db.prepare("UPDATE media_sessions SET session_state = 'EXPIRED', updated_at = ? WHERE session_id = ?").run(
         nowIso,
         row.session_id
       );
     }
 
-    // Check remaining waiting sessions have intact files
     const waiting = db
       .prepare(
-        "SELECT session_id, media_path FROM media_sessions WHERE session_state IN ('MEDIA_RECEIVED', 'AWAITING_MEDIA_CHOICE', 'AWAITING_AUDIO', 'AWAITING_FINAL_CONFIRMATION')"
+        `SELECT session_id, media_path, session_state FROM media_sessions WHERE session_state IN (${WAITING_SQL_PLACEHOLDERS})`
       )
-      .all() as Array<{ session_id: string; media_path: string | null }>;
+      .all() as Array<{ session_id: string; media_path: string | null; session_state: SessionState }>;
 
     let validCount = 0;
     let missingFiles = 0;
     for (const row of waiting) {
-      if (row.media_path && !fs.existsSync(row.media_path)) {
+      const requiresExistingMedia =
+        row.session_state !== 'STUDIO_IMAGE_CHOICE' && row.session_state !== 'BATCH_COLLECTING';
+      if (requiresExistingMedia && row.media_path && !fs.existsSync(row.media_path)) {
         db.prepare("UPDATE media_sessions SET session_state = 'EXPIRED', updated_at = ? WHERE session_id = ?").run(
           nowIso,
           row.session_id
@@ -181,7 +289,7 @@ class SessionManager {
     }
   }
 
-  // ---- Persistent v1.2.0 Media Sessions ----
+  // ---- Persistent v1.2.x / v1.2.8 Media & Studio Sessions ----
 
   createMediaSession(params: {
     userId: string;
@@ -194,7 +302,11 @@ class SessionManager {
     sourceUrl?: string | null;
     sessionState: SessionState;
     selectedMode?: SessionSelectedMode | null;
-    mediaPath: string;
+    studioStep?: StudioStep;
+    audioEditSettings?: Partial<AudioEditSettings>;
+    videoAudioBehavior?: VideoAudioBehavior | null;
+    batchItems?: BatchItem[];
+    mediaPath: string | null;
     hasOriginalAudio?: boolean;
     cropMode?: CropMode;
     qualityPreset?: QualityPreset;
@@ -212,13 +324,22 @@ class SessionManager {
     const expiresIso = new Date(nowMs + ttl * 1000).toISOString();
     const sessionId = `SES-${nowMs.toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
+    const initialAudioEdit: AudioEditSettings = {
+      ...DEFAULT_AUDIO_EDIT_SETTINGS,
+      volumePercent: cfg.defaultAudioVolume ?? 100,
+      normalize: cfg.defaultAudioNormalize ?? false,
+      loopToFit: cfg.defaultAudioLoop ?? false,
+      ...(params.audioEditSettings || {}),
+    };
+
     db.prepare(`
       INSERT INTO media_sessions (
         session_id, user_id, user_jid, chat_jid, original_message_id, prompt_message_id,
         input_media_type, source_platform, source_url, session_state, selected_mode,
+        studio_step, audio_edit_settings_json, video_audio_behavior, batch_items_json,
         media_path, audio_path, audio_source, replacement_enabled, has_original_audio,
         crop_mode, quality_preset, media_size, duration_seconds, media_hash, created_at, expires_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'none', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'none', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       sessionId,
       params.userId,
@@ -231,9 +352,13 @@ class SessionManager {
       params.sourceUrl ?? null,
       params.sessionState,
       params.selectedMode ?? null,
-      params.mediaPath,
+      params.studioStep ?? null,
+      JSON.stringify(initialAudioEdit),
+      params.videoAudioBehavior ?? null,
+      JSON.stringify(params.batchItems || []),
+      params.mediaPath ?? null,
       params.hasOriginalAudio ? 1 : 0,
-      params.cropMode || cfg.defaultCropMode || 'FIT',
+      params.cropMode || cfg.defaultCropMode || 'AUTO',
       params.qualityPreset || cfg.defaultQualityPreset || 'BALANCED',
       params.mediaSize ?? null,
       params.durationSeconds ?? null,
@@ -271,17 +396,28 @@ class SessionManager {
   updateMediaSession(
     sessionId: string,
     patch: Partial<{
+      originalMessageId: string | null;
       promptMessageId: string | null;
+      inputMediaType: SessionInputMediaType;
+      sourcePlatform: string;
+      sourceUrl: string | null;
       sessionState: SessionState;
       selectedMode: SessionSelectedMode | null;
+      studioStep: StudioStep;
+      audioEditSettings: AudioEditSettings;
+      videoAudioBehavior: VideoAudioBehavior | null;
+      batchItems: BatchItem[];
       mediaPath: string | null;
       audioPath: string | null;
       audioSource: AudioSourceMode;
       replacementEnabled: boolean;
+      hasOriginalAudio: boolean;
       trimStart: number | null;
       trimEnd: number | null;
       cropMode: CropMode;
       qualityPreset: QualityPreset;
+      mediaSize: number | null;
+      durationSeconds: number | null;
       jobId: string | null;
       refreshTtl: boolean;
     }>
@@ -297,35 +433,71 @@ class SessionManager {
       ? new Date(Date.now() + (cfg.sessionTtlSeconds || appConfig.sessionTtlSeconds) * 1000).toISOString()
       : existing.expiresAt;
 
+    const nextTrimStart = patch.trimStart !== undefined ? patch.trimStart : existing.trimStart;
+    const nextTrimEnd = patch.trimEnd !== undefined ? patch.trimEnd : existing.trimEnd;
+    const nextAudioEdit: AudioEditSettings = patch.audioEditSettings
+      ? {
+          ...patch.audioEditSettings,
+          trimStart: patch.trimStart !== undefined ? patch.trimStart : patch.audioEditSettings.trimStart,
+          trimEnd: patch.trimEnd !== undefined ? patch.trimEnd : patch.audioEditSettings.trimEnd,
+        }
+      : {
+          ...existing.audioEditSettings,
+          trimStart: nextTrimStart,
+          trimEnd: nextTrimEnd,
+        };
+
     db.prepare(`
       UPDATE media_sessions SET
+        original_message_id = ?,
         prompt_message_id = ?,
+        input_media_type = ?,
+        source_platform = ?,
+        source_url = ?,
         session_state = ?,
         selected_mode = ?,
+        studio_step = ?,
+        audio_edit_settings_json = ?,
+        video_audio_behavior = ?,
+        batch_items_json = ?,
         media_path = ?,
         audio_path = ?,
         audio_source = ?,
         replacement_enabled = ?,
+        has_original_audio = ?,
         trim_start = ?,
         trim_end = ?,
         crop_mode = ?,
         quality_preset = ?,
+        media_size = ?,
+        duration_seconds = ?,
         job_id = ?,
         expires_at = ?,
         updated_at = ?
       WHERE session_id = ?
     `).run(
+      patch.originalMessageId !== undefined ? patch.originalMessageId : existing.originalMessageId,
       patch.promptMessageId !== undefined ? patch.promptMessageId : existing.promptMessageId,
+      patch.inputMediaType ?? existing.inputMediaType,
+      patch.sourcePlatform ?? existing.sourcePlatform,
+      patch.sourceUrl !== undefined ? patch.sourceUrl : existing.sourceUrl,
       patch.sessionState ?? existing.sessionState,
       patch.selectedMode !== undefined ? patch.selectedMode : existing.selectedMode,
+      patch.studioStep !== undefined ? patch.studioStep : existing.studioStep,
+      JSON.stringify(nextAudioEdit),
+      patch.videoAudioBehavior !== undefined ? patch.videoAudioBehavior : existing.videoAudioBehavior,
+      JSON.stringify(patch.batchItems !== undefined ? patch.batchItems : existing.batchItems),
       patch.mediaPath !== undefined ? patch.mediaPath : existing.mediaPath,
       patch.audioPath !== undefined ? patch.audioPath : existing.audioPath,
       patch.audioSource ?? existing.audioSource,
       patch.replacementEnabled !== undefined ? (patch.replacementEnabled ? 1 : 0) : existing.replacementEnabled ? 1 : 0,
-      patch.trimStart !== undefined ? patch.trimStart : existing.trimStart,
-      patch.trimEnd !== undefined ? patch.trimEnd : existing.trimEnd,
+      patch.hasOriginalAudio !== undefined ? (patch.hasOriginalAudio ? 1 : 0) : existing.hasOriginalAudio ? 1 : 0,
+      nextTrimStart,
+      nextTrimEnd,
       patch.cropMode ?? existing.cropMode,
       patch.qualityPreset ?? existing.qualityPreset,
+      patch.mediaSize !== undefined ? patch.mediaSize : existing.mediaSize,
+      patch.durationSeconds !== undefined ? patch.durationSeconds : existing.durationSeconds,
       patch.jobId !== undefined ? patch.jobId : existing.jobId,
       nextExpiresAt,
       nowIso,
@@ -334,13 +506,33 @@ class SessionManager {
 
     const nextState = patch.sessionState ?? existing.sessionState;
     if (nextState === 'COMPLETED' || nextState === 'CANCELLED' || nextState === 'EXPIRED') {
-      // Preserve temp files ONLY if job failed (handled separately), otherwise clean up
-      this.safeRemoveFile(existing.mediaPath);
-      this.safeRemoveFile(existing.audioPath);
+      this.cleanupSessionTempFiles({
+        media_path: patch.mediaPath !== undefined ? patch.mediaPath : existing.mediaPath,
+        audio_path: patch.audioPath !== undefined ? patch.audioPath : existing.audioPath,
+        batch_items_json: JSON.stringify(patch.batchItems !== undefined ? patch.batchItems : existing.batchItems),
+      });
       this.abortControllers.delete(sessionId);
     }
 
     return this.getMediaSessionById(sessionId);
+  }
+
+  addBatchItemToSession(sessionId: string, item: Omit<BatchItem, 'index' | 'addedAt'>): MediaSessionRecord | null {
+    const existing = this.getMediaSessionById(sessionId);
+    if (!existing) return null;
+    const nextItems: BatchItem[] = [
+      ...existing.batchItems,
+      {
+        index: existing.batchItems.length + 1,
+        mediaPath: item.mediaPath,
+        mimeType: item.mimeType,
+        addedAt: new Date().toISOString(),
+      },
+    ];
+    return this.updateMediaSession(sessionId, {
+      batchItems: nextItems,
+      refreshTtl: true,
+    });
   }
 
   listActiveMediaSessionsForUser(userJid: string, chatJid: string): MediaSessionRecord[] {
@@ -359,7 +551,7 @@ class SessionManager {
         FROM media_sessions s
         LEFT JOIN users u ON s.user_id = u.id
         WHERE s.user_jid IN (${userPlaceholders}) AND s.chat_jid IN (${chatPlaceholders})
-          AND s.session_state IN ('MEDIA_RECEIVED', 'AWAITING_MEDIA_CHOICE', 'AWAITING_AUDIO', 'AWAITING_FINAL_CONFIRMATION', 'QUEUED', 'PROCESSING', 'UPLOADING', 'SENDING')
+          AND s.session_state IN (${ACTIVE_SQL_PLACEHOLDERS})
         ORDER BY s.updated_at DESC
       `)
       .all(...userCandidates, ...chatCandidates) as Array<Record<string, unknown>>;
@@ -368,7 +560,12 @@ class SessionManager {
 
   findMediaChoiceSession(userJid: string, chatJid: string, quotedId?: string | null): MediaSessionRecord | null {
     const active = this.listActiveMediaSessionsForUser(userJid, chatJid).filter(
-      (s) => s.sessionState === 'AWAITING_MEDIA_CHOICE' || s.sessionState === 'AWAITING_FINAL_CONFIRMATION'
+      (s) =>
+        s.sessionState === 'AWAITING_MEDIA_CHOICE' ||
+        s.sessionState === 'AWAITING_FINAL_CONFIRMATION' ||
+        s.sessionState === 'STUDIO_IMAGE_CHOICE' ||
+        s.sessionState === 'STUDIO_SOURCE_CHOICE' ||
+        s.sessionState === 'STUDIO_PREVIEW'
     );
     if (active.length === 0) return null;
     if (quotedId) {
@@ -378,9 +575,34 @@ class SessionManager {
     return active[0];
   }
 
+  findStudioSession(userJid: string, chatJid: string, quotedId?: string | null): MediaSessionRecord | null {
+    const active = this.listActiveMediaSessionsForUser(userJid, chatJid).filter((s) =>
+      s.sessionState.startsWith('STUDIO_')
+    );
+    if (active.length === 0) return null;
+    if (quotedId) {
+      const exact = active.find((s) => s.promptMessageId === quotedId || s.originalMessageId === quotedId);
+      if (exact) return exact;
+    }
+    return active[0];
+  }
+
+  findBatchSession(userJid: string, chatJid: string): MediaSessionRecord | null {
+    return (
+      this.listActiveMediaSessionsForUser(userJid, chatJid).find((s) => s.sessionState === 'BATCH_COLLECTING') || null
+    );
+  }
+
   findCustomizableSession(userJid: string, chatJid: string, quotedId?: string | null): MediaSessionRecord | null {
     const active = this.listActiveMediaSessionsForUser(userJid, chatJid).filter(
-      (s) => s.sessionState === 'AWAITING_MEDIA_CHOICE' || s.sessionState === 'AWAITING_AUDIO'
+      (s) =>
+        s.sessionState === 'AWAITING_MEDIA_CHOICE' ||
+        s.sessionState === 'AWAITING_AUDIO' ||
+        s.sessionState === 'STUDIO_IMAGE_CHOICE' ||
+        s.sessionState === 'STUDIO_SOURCE_CHOICE' ||
+        s.sessionState === 'STUDIO_AWAITING_MEDIA' ||
+        s.sessionState === 'STUDIO_AUDIO_EDIT' ||
+        s.sessionState === 'STUDIO_PREVIEW'
     );
     if (active.length === 0) return null;
     if (quotedId) {
@@ -393,8 +615,8 @@ class SessionManager {
   /**
    * Matches incoming audio strictly within (userJid, chatJid) scope:
    * 1. Exact reply to original media message ID or bot prompt message ID
-   * 2. Plain upload (no reply) if exactly 1 AWAITING_AUDIO session is active for that user+chat
-   * 3. Returns ambiguous list if >1 AWAITING_AUDIO sessions exist without matching quote
+   * 2. Plain upload (no reply) if exactly 1 awaiting-audio session is active for that user+chat
+   * 3. Returns ambiguous list if >1 awaiting-audio sessions exist without matching quote
    */
   findMatchingAudioSession(params: {
     userJid: string;
@@ -402,7 +624,10 @@ class SessionManager {
     quotedStanzaId?: string | null;
   }): { match: MediaSessionRecord | null; ambiguous: MediaSessionRecord[] } {
     const awaiting = this.listActiveMediaSessionsForUser(params.userJid, params.chatJid).filter(
-      (s) => s.sessionState === 'AWAITING_AUDIO'
+      (s) =>
+        s.sessionState === 'AWAITING_AUDIO' ||
+        s.sessionState === 'STUDIO_AWAITING_MEDIA' ||
+        s.sessionState === 'STUDIO_SOURCE_CHOICE'
     );
     if (awaiting.length === 0) {
       return { match: null, ambiguous: [] };
@@ -483,6 +708,8 @@ class SessionManager {
     processing: number;
     queued: number;
     expiredRecent: number;
+    activeStudioTotal: number;
+    activeBatchTotal: number;
   } {
     this.ensureRecovered();
     this.pruneExpired();
@@ -494,19 +721,40 @@ class SessionManager {
     const counts: Record<string, number> = {};
     for (const r of rows) counts[r.session_state] = r.cnt;
 
-    const awaitingChoice = (counts['AWAITING_MEDIA_CHOICE'] || 0) + (counts['AWAITING_FINAL_CONFIRMATION'] || 0);
-    const awaitingAudio = counts['AWAITING_AUDIO'] || 0;
+    const awaitingChoice =
+      (counts['AWAITING_MEDIA_CHOICE'] || 0) +
+      (counts['AWAITING_FINAL_CONFIRMATION'] || 0) +
+      (counts['STUDIO_IMAGE_CHOICE'] || 0) +
+      (counts['STUDIO_SOURCE_CHOICE'] || 0) +
+      (counts['STUDIO_AUDIO_EDIT'] || 0) +
+      (counts['STUDIO_PREVIEW'] || 0);
+    const awaitingAudio = (counts['AWAITING_AUDIO'] || 0) + (counts['STUDIO_AWAITING_MEDIA'] || 0);
     const processing =
       (counts['PROCESSING'] || 0) + (counts['UPLOADING'] || 0) + (counts['SENDING'] || 0);
     const queued = counts['QUEUED'] || 0;
+    const activeStudioTotal =
+      (counts['STUDIO_IMAGE_CHOICE'] || 0) +
+      (counts['STUDIO_SOURCE_CHOICE'] || 0) +
+      (counts['STUDIO_AWAITING_MEDIA'] || 0) +
+      (counts['STUDIO_AUDIO_EDIT'] || 0) +
+      (counts['STUDIO_PREVIEW'] || 0);
+    const activeBatchTotal = counts['BATCH_COLLECTING'] || 0;
 
     return {
-      totalActive: awaitingChoice + awaitingAudio + processing + queued + (counts['MEDIA_RECEIVED'] || 0),
+      totalActive:
+        awaitingChoice +
+        awaitingAudio +
+        processing +
+        queued +
+        activeBatchTotal +
+        (counts['MEDIA_RECEIVED'] || 0),
       awaitingChoice,
       awaitingAudio,
       processing,
       queued,
       expiredRecent: counts['EXPIRED'] || 0,
+      activeStudioTotal,
+      activeBatchTotal,
     };
   }
 
@@ -604,13 +852,17 @@ class SessionManager {
       const db = getDb();
       const expiredRows = db
         .prepare(
-          "SELECT session_id, media_path, audio_path FROM media_sessions WHERE expires_at <= ? AND session_state IN ('MEDIA_RECEIVED', 'AWAITING_MEDIA_CHOICE', 'AWAITING_AUDIO', 'AWAITING_FINAL_CONFIRMATION')"
+          `SELECT session_id, media_path, audio_path, batch_items_json FROM media_sessions WHERE expires_at <= ? AND session_state IN (${WAITING_SQL_PLACEHOLDERS})`
         )
-        .all(nowIso) as Array<{ session_id: string; media_path: string | null; audio_path: string | null }>;
+        .all(nowIso) as Array<{
+        session_id: string;
+        media_path: string | null;
+        audio_path: string | null;
+        batch_items_json: string | null;
+      }>;
 
       for (const row of expiredRows) {
-        this.safeRemoveFile(row.media_path);
-        this.safeRemoveFile(row.audio_path);
+        this.cleanupSessionTempFiles(row);
         db.prepare("UPDATE media_sessions SET session_state = 'EXPIRED', updated_at = ? WHERE session_id = ?").run(
           nowIso,
           row.session_id
@@ -640,3 +892,4 @@ class SessionManager {
 }
 
 export const sessionManager = new SessionManager();
+

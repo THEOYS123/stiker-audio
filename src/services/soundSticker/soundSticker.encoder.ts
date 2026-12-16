@@ -2,9 +2,10 @@ import { appConfig } from '../../server/config';
 import {
   audioToOpus,
   imageToAnimatedWebp,
+  mixAudioTracksToOpus,
   videoToAnimatedWebp,
 } from '../../server/media/mediaProcessor';
-import type { CropMode, QualityPreset } from '../../shared/types';
+import type { AudioEditSettings, CropMode, QualityPreset } from '../../shared/types';
 import {
   SoundStickerEngineError,
   validateOpusAudioBuffer,
@@ -16,6 +17,9 @@ export interface EncodeSoundStickerInput {
   mediaBuffer: Buffer;
   audioBuffer?: Buffer;
   replaceAudio?: boolean;
+  mixAudio?: boolean;
+  loopOriginalAudio?: boolean;
+  audioEditSettings?: Partial<AudioEditSettings>;
   packName: string;
   publisher?: string;
   maxDurationSeconds?: number;
@@ -47,8 +51,11 @@ export async function encodeSoundStickerAssets(
   );
   const webpMaxBytes = input.webpMaxBytes ?? appConfig.soundStickerWebpMaxBytes;
   const publisher = input.publisher || 'Sticker Sound Bot';
-  const cropMode = input.cropMode || 'FIT';
+  const cropMode = input.cropMode || 'AUTO';
   const qualityPreset = input.qualityPreset || 'BALANCED';
+  const audioEdit: Partial<AudioEditSettings> = {
+    ...(input.audioEditSettings || {}),
+  };
 
   let webpBuffer: Buffer;
   let width = 512;
@@ -70,9 +77,10 @@ export async function encodeSoundStickerAssets(
     await input.onStage?.('ENCODING_AUDIO');
     const opusRes = await audioToOpus(sourceAudio, {
       maxDurationSeconds: maxDuration,
-      trimStartSeconds: input.trimStartSeconds,
-      trimEndSeconds: input.trimEndSeconds,
+      trimStartSeconds: audioEdit.trimStart ?? input.trimStartSeconds,
+      trimEndSeconds: audioEdit.trimEnd ?? input.trimEndSeconds,
       qualityPreset,
+      audioEdit,
     });
     const syncedDuration = Math.min(maxDuration, Math.max(1, Math.ceil(opusRes.durationSeconds)));
 
@@ -95,13 +103,21 @@ export async function encodeSoundStickerAssets(
   } else {
     // STRICT AUDIO ISOLATION:
     // videoToAnimatedWebp ALWAYS strips audio (-an).
-    // When replaceAudio / video_audio is used, ONLY input.audioBuffer is allowed (never fallback to original video audio).
-    const isReplacement = Boolean(input.replaceAudio || input.inputType === 'video_audio');
+    // When replaceAudio / video_audio is used without mixAudio, ONLY input.audioBuffer is allowed.
+    const isMix = Boolean(input.mixAudio);
+    const isReplacement = !isMix && Boolean(input.replaceAudio || input.inputType === 'video_audio');
     if (isReplacement && (!input.audioBuffer || input.audioBuffer.length === 0)) {
       throw new SoundStickerEngineError(
         'MISSING_REPLACEMENT_AUDIO',
         'audio_check',
         'Mode ganti audio memerlukan file audio baru. Audio asli video tidak digunakan.'
+      );
+    }
+    if (isMix && (!input.audioBuffer || input.audioBuffer.length === 0)) {
+      throw new SoundStickerEngineError(
+        'MISSING_MIX_AUDIO',
+        'audio_check',
+        'Mode mix audio memerlukan audio tambahan untuk digabung dengan audio asli video.'
       );
     }
 
@@ -123,14 +139,34 @@ export async function encodeSoundStickerAssets(
     );
 
     await input.onStage?.('ENCODING_AUDIO');
-    const audioSourceBuffer = isReplacement ? input.audioBuffer! : input.audioBuffer || input.mediaBuffer;
-    const opusRes = await audioToOpus(audioSourceBuffer, {
-      maxDurationSeconds: syncedAudioMax,
-      // Apply trim only when extracting from original video/tiktok; replacement audio plays cleanly from start matched to clip duration
-      trimStartSeconds: isReplacement ? null : input.trimStartSeconds,
-      trimEndSeconds: isReplacement ? null : input.trimEndSeconds,
-      qualityPreset,
-    });
+    let opusRes;
+    if (isMix) {
+      if (!videoRes.hasOriginalAudio) {
+        throw new SoundStickerEngineError(
+          'MISSING_ORIGINAL_AUDIO_FOR_MIX',
+          'audio_check',
+          'Video tidak memiliki suara asli untuk di-mix. Gunakan mode Ganti Audio.'
+        );
+      }
+      opusRes = await mixAudioTracksToOpus(input.mediaBuffer, input.audioBuffer!, {
+        maxDurationSeconds: syncedAudioMax,
+        qualityPreset,
+        audioEdit,
+      });
+    } else {
+      const audioSourceBuffer = isReplacement ? input.audioBuffer! : input.audioBuffer || input.mediaBuffer;
+      const effectiveAudioEdit: Partial<AudioEditSettings> = {
+        ...audioEdit,
+        loopToFit: Boolean(audioEdit.loopToFit || (!isReplacement && input.loopOriginalAudio)),
+      };
+      opusRes = await audioToOpus(audioSourceBuffer, {
+        maxDurationSeconds: syncedAudioMax,
+        trimStartSeconds: isReplacement ? audioEdit.trimStart ?? null : input.trimStartSeconds,
+        trimEndSeconds: isReplacement ? audioEdit.trimEnd ?? null : input.trimEndSeconds,
+        qualityPreset,
+        audioEdit: effectiveAudioEdit,
+      });
+    }
 
     webpBuffer = videoRes.webpBuffer;
     width = videoRes.width;
@@ -160,3 +196,4 @@ export async function encodeSoundStickerAssets(
     audioMimetype,
   };
 }
+

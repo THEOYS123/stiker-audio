@@ -2,7 +2,7 @@ import type { PlatformProviderId, ProviderCapability } from '../../shared/types'
 
 export interface ProviderMediaResult {
   provider: PlatformProviderId;
-  mediaKind: 'video' | 'image';
+  mediaKind: 'video' | 'image' | 'audio';
   title: string;
   author?: string;
   videoBuffer?: Buffer;

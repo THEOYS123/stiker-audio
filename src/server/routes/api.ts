@@ -14,7 +14,7 @@ import {
   removeAdmin,
   setAdminPermissions,
 } from '../services/adminService';
-import { getSystemHealthSnapshot } from '../services/healthService';
+import { getDirSizeBytes, getSystemHealthSnapshot } from '../services/healthService';
 import { getUpdateCenterData, runUpdateCheck, triggerManualRollback } from '../../services/update/update.manager';
 import {
   cancelBroadcast,
@@ -29,10 +29,12 @@ import { getBotConfig, resetWelcomeMessage, updateBotConfig } from '../services/
 import { sessionManager } from '../services/sessionService';
 import {
   cancelActiveJobById,
+  countAllSoundFavorites,
   countTotalQueuedOrActiveJobs,
   deleteUserAndData,
   exportUsersCsv,
   getStickerJobById,
+  getStudioJobMetrics,
   getUserByIdentifier,
   getUserStatistics,
   listStickerJobs,
@@ -54,6 +56,7 @@ import type {
   PlatformProviderId,
   QualityPreset,
   SessionState,
+  StudioMonitorData,
 } from '../../shared/types';
 import { createAuthRouter, createRateLimiter, requireDashboardAuth, type AuthenticatedRequest } from './auth';
 
@@ -159,6 +162,80 @@ export function createApiRouter(): Router {
     res.json({ telemetry, compatibility });
   });
 
+  // Sound Sticker Studio Monitor (v1.2.8)
+  router.get('/studio/monitor', async (_req, res) => {
+    const [health] = await Promise.all([getSystemHealthSnapshot()]);
+    const cfg = getBotConfig();
+    const compat = inspectSoundStickerSupport(cfg.soundStickersEnabled, cfg.soundStickerAllowFallback);
+    const telemetry = getNativeSoundStickerTelemetry();
+    const sessSummary = sessionManager.getSessionsSummary();
+    const jobMetrics = getStudioJobMetrics();
+    const providers = providerRegistry.listProviderStatuses();
+    const recentStudioJobs = listStickerJobs({ limit: 40 })
+      .filter((j) => j.inputType === 'image_audio' || j.soundEnabled || j.sourceType === 'whatsapp_batch')
+      .slice(0, 20);
+
+    const payload: StudioMonitorData = {
+      appVersion: appConfig.appVersion,
+      studioEnabled: cfg.studioEnabled,
+      checkedAt: new Date().toISOString(),
+      jobs: jobMetrics,
+      sessions: {
+        activeTotal: sessSummary.totalActive,
+        activeStudioTotal: sessSummary.activeStudioTotal,
+        awaitingAudio: sessSummary.awaitingAudio,
+        activeBatchTotal: sessSummary.activeBatchTotal,
+      },
+      queue: {
+        activeWorkers: health.processing.activeWorkers,
+        maxWorkers: health.processing.maxWorkers,
+        queuedJobs: health.processing.queuedJobs,
+        maxQueueSize: health.processing.maxQueueSize,
+      },
+      storage: {
+        dataDir: appConfig.dataDir,
+        dbSizeBytes: health.database.dbSizeBytes,
+        previewsBytes: getDirSizeBytes(appConfig.stickerPreviewDir),
+        favoritesBytes: getDirSizeBytes(appConfig.favoritesDir),
+        tempBytes: getDirSizeBytes(appConfig.tempDir),
+        favoritesCount: countAllSoundFavorites(),
+        diskFreeMb: health.mediaEngine.diskFreeMb,
+      },
+      audioEngine: {
+        healthy:
+          health.mediaEngine.ffmpegAvailable && health.mediaEngine.libopus && health.mediaEngine.sharpAvailable,
+        ffmpegAvailable: health.mediaEngine.ffmpegAvailable,
+        ffprobeAvailable: health.mediaEngine.ffprobeAvailable,
+        sharpAvailable: health.mediaEngine.sharpAvailable,
+        libopus: health.mediaEngine.libopus,
+        libwebpAnim: health.mediaEngine.libwebpAnim,
+        nativeField134Ready: compat.nativeProtoField134 && compat.roundTripVerified,
+        lastTestOk: telemetry.lastTestOk,
+        lastTestAt: telemetry.lastTestAt,
+      },
+      providers,
+      recentStudioJobs,
+    };
+
+    res.json(payload);
+  });
+
+  router.post('/studio/toggle', (req: AuthenticatedRequest, res) => {
+    const current = getBotConfig();
+    const nextEnabled =
+      typeof req.body?.enabled === 'boolean' ? req.body.enabled : !current.studioEnabled;
+    const updated = updateBotConfig({ studioEnabled: nextEnabled });
+    recordAuditLog({
+      actorJid: 'DASHBOARD',
+      actorPhone: req.dashboardUser || 'admin',
+      action: 'TOGGLE_STUDIO',
+      target: 'studio_enabled',
+      result: 'SUCCESS',
+      details: `studioEnabled=${updated.studioEnabled}`,
+    });
+    res.json({ studioEnabled: updated.studioEnabled, config: updated });
+  });
+
   // Session Monitoring
   router.get('/sessions', (req, res) => {
     const stateParam = typeof req.query.state === 'string' ? req.query.state : 'ACTIVE';
@@ -170,6 +247,12 @@ export function createApiRouter(): Router {
       'AWAITING_MEDIA_CHOICE',
       'AWAITING_AUDIO',
       'AWAITING_FINAL_CONFIRMATION',
+      'STUDIO_IMAGE_CHOICE',
+      'STUDIO_SOURCE_CHOICE',
+      'STUDIO_AWAITING_MEDIA',
+      'STUDIO_AUDIO_EDIT',
+      'STUDIO_PREVIEW',
+      'BATCH_COLLECTING',
       'QUEUED',
       'PROCESSING',
       'UPLOADING',
@@ -606,6 +689,13 @@ export function createApiRouter(): Router {
         typeof req.body?.soundStickerAllowFallback === 'boolean'
           ? req.body.soundStickerAllowFallback
           : undefined,
+      studioEnabled: typeof req.body?.studioEnabled === 'boolean' ? req.body.studioEnabled : undefined,
+      defaultAudioVolume:
+        typeof req.body?.defaultAudioVolume === 'number' ? req.body.defaultAudioVolume : undefined,
+      defaultAudioNormalize:
+        typeof req.body?.defaultAudioNormalize === 'boolean' ? req.body.defaultAudioNormalize : undefined,
+      defaultAudioLoop:
+        typeof req.body?.defaultAudioLoop === 'boolean' ? req.body.defaultAudioLoop : undefined,
       mediaConfirmationEnabled:
         typeof req.body?.mediaConfirmationEnabled === 'boolean' ? req.body.mediaConfirmationEnabled : undefined,
       defaultVideoMode:
@@ -626,7 +716,13 @@ export function createApiRouter(): Router {
       cooldownSeconds: typeof req.body?.cooldownSeconds === 'number' ? req.body.cooldownSeconds : undefined,
       maxQueueSize: typeof req.body?.maxQueueSize === 'number' ? req.body.maxQueueSize : undefined,
       defaultCropMode:
-        cropVal === 'FIT' || cropVal === 'FILL' || cropVal === 'CENTER' ? (cropVal as CropMode) : undefined,
+        cropVal === 'AUTO' ||
+        cropVal === 'FIT' ||
+        cropVal === 'FILL' ||
+        cropVal === 'CENTER' ||
+        cropVal === 'CIRCULAR'
+          ? (cropVal as CropMode)
+          : undefined,
       defaultQualityPreset:
         qualVal === 'SMALL' || qualVal === 'BALANCED' || qualVal === 'HIGH' ? (qualVal as QualityPreset) : undefined,
       maintenanceMode: typeof req.body?.maintenanceMode === 'boolean' ? req.body.maintenanceMode : undefined,

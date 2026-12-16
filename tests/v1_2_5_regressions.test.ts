@@ -537,7 +537,7 @@ test('REST API v1.2.5 exposes /updates, /system/health, /admins/diagnostics, and
     const statusRes = await fetch(`${baseUrl}/status`);
     assert.equal(statusRes.status, 200);
     const statusJson = (await statusRes.json()) as { version: string };
-    assert.equal(statusJson.version, '1.2.5');
+    assert.equal(statusJson.version, '1.2.8');
 
     const setupRes = await fetch(`${baseUrl}/auth/bootstrap`, {
       method: 'POST',

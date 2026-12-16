@@ -527,7 +527,7 @@ test('TC11: Strict native failure does not fall back to plain sticker and update
     const statusRes = await fetch(`${baseUrl}/status`);
     assert.equal(statusRes.status, 200);
     const statusJson = (await statusRes.json()) as { version: string; mediaEngineReady: boolean };
-    assert.equal(statusJson.version, '1.2.5');
+    assert.equal(statusJson.version, '1.2.8');
     assert.equal(statusJson.mediaEngineReady, true);
 
     // Bootstrap dashboard admin for ephemeral test DB & use Bearer token
@@ -544,8 +544,8 @@ test('TC11: Strict native failure does not fall back to plain sticker and update
     const overviewRes = await fetch(`${baseUrl}/dashboard/overview`, { headers: authHeader });
     assert.equal(overviewRes.status, 200);
     const overviewJson = (await overviewRes.json()) as { appVersion: string; providersSummary: { total: number } };
-    assert.equal(overviewJson.appVersion, '1.2.5');
-    assert.equal(overviewJson.providersSummary.total, 7);
+    assert.equal(overviewJson.appVersion, '1.2.8');
+    assert.equal(overviewJson.providersSummary.total, 9);
 
     const selfTestRes = await fetch(`${baseUrl}/sound-sticker/test`, {
       method: 'POST',
@@ -563,7 +563,7 @@ test('TC11: Strict native failure does not fall back to plain sticker and update
     const providersRes = await fetch(`${baseUrl}/providers`, { headers: authHeader });
     assert.equal(providersRes.status, 200);
     const providersJson = (await providersRes.json()) as { providers: Array<{ provider: string }> };
-    assert.equal(providersJson.providers.length, 7);
+    assert.equal(providersJson.providers.length, 9);
 
     const jobsRes = await fetch(`${baseUrl}/jobs?limit=20`, { headers: authHeader });
     assert.equal(jobsRes.status, 200);

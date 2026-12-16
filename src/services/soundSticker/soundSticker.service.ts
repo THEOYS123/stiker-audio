@@ -6,6 +6,7 @@ import { probeMediaCapabilities, saveStickerPreview } from '../../server/media/m
 import { buildSafeDiagnosticSummary, createBugReport } from '../../server/services/bugReportService';
 import { completeStickerJob, updateJobStageStatus } from '../../server/services/userService';
 import type {
+  AudioEditSettings,
   AudioSourceMode,
   CropMode,
   NativeSoundStickerTelemetry,
@@ -98,6 +99,9 @@ export interface ProcessAndSendSoundStickerParams {
   mediaBuffer: Buffer;
   audioBuffer?: Buffer;
   replaceAudio?: boolean;
+  mixAudio?: boolean;
+  loopOriginalAudio?: boolean;
+  audioEditSettings?: Partial<AudioEditSettings>;
   audioMode?: AudioSourceMode;
   quoted?: WAMessage;
   botName: string;
@@ -128,6 +132,9 @@ export async function processAndSendSoundSticker(
     mediaBuffer,
     audioBuffer,
     replaceAudio,
+    mixAudio,
+    loopOriginalAudio,
+    audioEditSettings,
     audioMode,
     quoted,
     botName,
@@ -147,7 +154,16 @@ export async function processAndSendSoundSticker(
   const effectiveAllowFallback = Boolean(allowFallback);
   const effectiveNativeOnly = (nativeOnly ?? appConfig.soundStickerNativeOnly) && !effectiveAllowFallback;
   const effectiveAudioMode: AudioSourceMode =
-    audioMode || (replaceAudio || inputType === 'video_audio' ? 'replacement' : inputType === 'image_audio' ? 'attached' : 'original');
+    audioMode ||
+    (mixAudio
+      ? 'mix'
+      : loopOriginalAudio
+        ? 'loop_original'
+        : replaceAudio || inputType === 'video_audio'
+          ? 'replacement'
+          : inputType === 'image_audio'
+            ? 'attached'
+            : 'original');
 
   try {
     if (!soundStickersEnabled && !effectiveAllowFallback) {
@@ -180,6 +196,9 @@ export async function processAndSendSoundSticker(
       mediaBuffer,
       audioBuffer,
       replaceAudio,
+      mixAudio,
+      loopOriginalAudio,
+      audioEditSettings,
       packName: botName,
       publisher: 'Sticker Sound Bot',
       maxDurationSeconds: maxDurationSeconds ?? appConfig.soundStickerAudioMaxSeconds,
@@ -277,4 +296,12 @@ export async function processAndSendSoundSticker(
   }
 }
 
+export const NativeSoundStickerEngine = {
+  processAndSend: processAndSendSoundSticker,
+  testEngine: runNativeEngineSelfTest,
+  getTelemetry: getNativeSoundStickerTelemetry,
+  inspectSupport: inspectSoundStickerSupport,
+};
+
 export { inspectSoundStickerSupport as getSoundStickerCompatibility } from './soundSticker.compatibility';
+

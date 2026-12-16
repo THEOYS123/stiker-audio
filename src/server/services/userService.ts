@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
+import { appConfig } from '../config';
 import { getDb } from '../db/database';
 import { isLidJid, isPnJid, lookupMappingInDb, persistPnLidMapping } from '../bot/senderIdentity';
 import { normalizeJid, normalizePhone } from './adminService';
@@ -10,9 +12,11 @@ import type {
   JobStatus,
   OutputType,
   QualityPreset,
+  SoundFavoriteRecord,
   StickerJobRecord,
   StickerUserSettings,
   UserRecord,
+  VideoAudioBehavior,
 } from '../../shared/types';
 
 function mapUserRow(r: Record<string, unknown>): UserRecord {
@@ -204,22 +208,51 @@ export function getStickerUserSettings(userId: string): StickerUserSettings {
     const now = new Date().toISOString();
     const optIn = userRow ? Boolean(userRow.announcement_opt_in) : true;
     db.prepare(`
-      INSERT OR IGNORE INTO sticker_user_settings (user_id, preferred_quality, preferred_crop, announcement_opt_in, updated_at)
-      VALUES (?, 'BALANCED', 'FIT', ?, ?)
+      INSERT OR IGNORE INTO sticker_user_settings (
+        user_id, preferred_quality, preferred_crop, default_sticker_mode, default_audio_mode,
+        default_volume_percent, default_normalize, default_loop_audio, announcement_opt_in, updated_at
+      ) VALUES (?, 'BALANCED', 'AUTO', 'ask', 'original', 100, 0, 0, ?, ?)
     `).run(userId, optIn ? 1 : 0, now);
     return {
       userId,
       preferredQuality: 'BALANCED',
-      preferredCrop: 'FIT',
+      preferredCrop: 'AUTO',
+      defaultStickerMode: 'ask',
+      defaultAudioMode: 'original',
+      defaultVolumePercent: 100,
+      defaultNormalize: false,
+      defaultLoopAudio: false,
       announcementOptIn: optIn,
       updatedAt: now,
     };
   }
+  const rawCrop = String(row.preferred_crop || '').toUpperCase();
+  const preferredCrop: CropMode =
+    rawCrop === 'FIT' || rawCrop === 'FILL' || rawCrop === 'CENTER' || rawCrop === 'CIRCULAR' || rawCrop === 'AUTO'
+      ? (rawCrop as CropMode)
+      : 'AUTO';
+  const rawStickerMode = String(row.default_sticker_mode || 'ask');
+  const defaultStickerMode: StickerUserSettings['defaultStickerMode'] =
+    rawStickerMode === 'static_sticker' || rawStickerMode === 'sound_sticker' ? rawStickerMode : 'ask';
+  const rawAudioMode = String(row.default_audio_mode || 'original');
+  const defaultAudioMode: VideoAudioBehavior =
+    rawAudioMode === 'replace' || rawAudioMode === 'loop_original' || rawAudioMode === 'mix' || rawAudioMode === 'mute'
+      ? rawAudioMode
+      : 'original';
+
   return {
     userId: String(row.user_id),
     preferredQuality:
       row.preferred_quality === 'SMALL' || row.preferred_quality === 'HIGH' ? row.preferred_quality : 'BALANCED',
-    preferredCrop: row.preferred_crop === 'FILL' || row.preferred_crop === 'CENTER' ? row.preferred_crop : 'FIT',
+    preferredCrop,
+    defaultStickerMode,
+    defaultAudioMode,
+    defaultVolumePercent:
+      row.default_volume_percent != null
+        ? Math.min(300, Math.max(20, Number(row.default_volume_percent)))
+        : 100,
+    defaultNormalize: Boolean(row.default_normalize),
+    defaultLoopAudio: Boolean(row.default_loop_audio),
     announcementOptIn: Boolean(row.announcement_opt_in),
     updatedAt: String(row.updated_at),
   };
@@ -227,13 +260,35 @@ export function getStickerUserSettings(userId: string): StickerUserSettings {
 
 export function updateStickerUserSettings(
   userId: string,
-  patch: Partial<Pick<StickerUserSettings, 'preferredQuality' | 'preferredCrop' | 'announcementOptIn'>>
+  patch: Partial<
+    Pick<
+      StickerUserSettings,
+      | 'preferredQuality'
+      | 'preferredCrop'
+      | 'defaultStickerMode'
+      | 'defaultAudioMode'
+      | 'defaultVolumePercent'
+      | 'defaultNormalize'
+      | 'defaultLoopAudio'
+      | 'announcementOptIn'
+    >
+  >
 ): StickerUserSettings {
   const current = getStickerUserSettings(userId);
   const next: StickerUserSettings = {
     userId,
     preferredQuality: patch.preferredQuality || current.preferredQuality,
     preferredCrop: patch.preferredCrop || current.preferredCrop,
+    defaultStickerMode: patch.defaultStickerMode || current.defaultStickerMode,
+    defaultAudioMode: patch.defaultAudioMode || current.defaultAudioMode,
+    defaultVolumePercent:
+      typeof patch.defaultVolumePercent === 'number'
+        ? Math.min(300, Math.max(20, Math.round(patch.defaultVolumePercent)))
+        : current.defaultVolumePercent,
+    defaultNormalize:
+      typeof patch.defaultNormalize === 'boolean' ? patch.defaultNormalize : current.defaultNormalize,
+    defaultLoopAudio:
+      typeof patch.defaultLoopAudio === 'boolean' ? patch.defaultLoopAudio : current.defaultLoopAudio,
     announcementOptIn:
       typeof patch.announcementOptIn === 'boolean' ? patch.announcementOptIn : current.announcementOptIn,
     updatedAt: new Date().toISOString(),
@@ -241,19 +296,134 @@ export function updateStickerUserSettings(
 
   const db = getDb();
   db.prepare(`
-    INSERT INTO sticker_user_settings (user_id, preferred_quality, preferred_crop, announcement_opt_in, updated_at)
-    VALUES (?, ?, ?, ?, ?)
+    INSERT INTO sticker_user_settings (
+      user_id, preferred_quality, preferred_crop, default_sticker_mode, default_audio_mode,
+      default_volume_percent, default_normalize, default_loop_audio, announcement_opt_in, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(user_id) DO UPDATE SET
       preferred_quality = excluded.preferred_quality,
       preferred_crop = excluded.preferred_crop,
+      default_sticker_mode = excluded.default_sticker_mode,
+      default_audio_mode = excluded.default_audio_mode,
+      default_volume_percent = excluded.default_volume_percent,
+      default_normalize = excluded.default_normalize,
+      default_loop_audio = excluded.default_loop_audio,
       announcement_opt_in = excluded.announcement_opt_in,
       updated_at = excluded.updated_at
-  `).run(userId, next.preferredQuality, next.preferredCrop, next.announcementOptIn ? 1 : 0, next.updatedAt);
+  `).run(
+    userId,
+    next.preferredQuality,
+    next.preferredCrop,
+    next.defaultStickerMode,
+    next.defaultAudioMode,
+    next.defaultVolumePercent,
+    next.defaultNormalize ? 1 : 0,
+    next.defaultLoopAudio ? 1 : 0,
+    next.announcementOptIn ? 1 : 0,
+    next.updatedAt
+  );
 
   if (typeof patch.announcementOptIn === 'boolean') {
     db.prepare('UPDATE users SET announcement_opt_in = ? WHERE id = ?').run(next.announcementOptIn ? 1 : 0, userId);
   }
   return next;
+}
+
+function mapFavoriteRow(r: Record<string, unknown>): SoundFavoriteRecord {
+  return {
+    id: String(r.id),
+    userId: String(r.user_id),
+    name: String(r.name),
+    filePath: String(r.file_path),
+    durationSeconds: Number(r.duration_seconds) || 0,
+    sizeBytes: Number(r.size_bytes) || 0,
+    createdAt: String(r.created_at),
+  };
+}
+
+export function saveSoundFavorite(params: {
+  userId: string;
+  name: string;
+  opusBuffer: Buffer;
+  durationSeconds: number;
+}): { ok: true; favorite: SoundFavoriteRecord } | { ok: false; error: string } {
+  const db = getDb();
+  const existingCount = (
+    db.prepare('SELECT COUNT(*) as cnt FROM sound_favorites WHERE user_id = ?').get(params.userId) as { cnt: number }
+  ).cnt;
+  if (existingCount >= appConfig.maxFavoritesPerUser) {
+    return {
+      ok: false,
+      error: `Batas maksimum Sound Favorite per pengguna (${appConfig.maxFavoritesPerUser}) sudah tercapai. Hapus dulu dengan *sounddelete <id/nama>*.`,
+    };
+  }
+
+  const favId = `FAV-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  const cleanName = params.name.trim().slice(0, 48) || `Sound ${existingCount + 1}`;
+  const favDir = path.resolve(appConfig.favoritesDir);
+  fs.mkdirSync(favDir, { recursive: true });
+  const filename = `${params.userId.replace(/[^a-zA-Z0-9_-]/g, '_')}_${favId}.ogg`;
+  const targetPath = path.resolve(favDir, filename);
+  if (!targetPath.startsWith(favDir + path.sep)) {
+    return { ok: false, error: 'Path Sound Favorite tidak valid.' };
+  }
+
+  fs.writeFileSync(targetPath, params.opusBuffer);
+  const now = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO sound_favorites (id, user_id, name, file_path, duration_seconds, size_bytes, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(favId, params.userId, cleanName, targetPath, params.durationSeconds, params.opusBuffer.length, now);
+
+  const row = db.prepare('SELECT * FROM sound_favorites WHERE id = ?').get(favId) as Record<string, unknown>;
+  return { ok: true, favorite: mapFavoriteRow(row) };
+}
+
+export function listSoundFavorites(userId: string): SoundFavoriteRecord[] {
+  const db = getDb();
+  const rows = db
+    .prepare('SELECT * FROM sound_favorites WHERE user_id = ? ORDER BY created_at DESC')
+    .all(userId) as Array<Record<string, unknown>>;
+  return rows.map(mapFavoriteRow);
+}
+
+export function getSoundFavoriteByIdentifier(userId: string, identifier: string): SoundFavoriteRecord | null {
+  const favs = listSoundFavorites(userId);
+  const clean = identifier.trim();
+  if (!clean) return null;
+  const idx = Number.parseInt(clean, 10);
+  if (Number.isFinite(idx) && String(idx) === clean && idx >= 1 && idx <= favs.length) {
+    return favs[idx - 1];
+  }
+  const lower = clean.toLowerCase();
+  return (
+    favs.find((f) => f.id.toLowerCase() === lower || f.name.toLowerCase() === lower) ||
+    favs.find((f) => f.name.toLowerCase().includes(lower)) ||
+    null
+  );
+}
+
+export function deleteSoundFavorite(userId: string, identifier: string): SoundFavoriteRecord | null {
+  const found = getSoundFavoriteByIdentifier(userId, identifier);
+  if (!found) return null;
+  const db = getDb();
+  db.prepare('DELETE FROM sound_favorites WHERE id = ? AND user_id = ?').run(found.id, userId);
+  try {
+    const favDir = path.resolve(appConfig.favoritesDir);
+    const resolved = path.resolve(found.filePath);
+    if (resolved.startsWith(favDir + path.sep) && fs.existsSync(resolved)) {
+      fs.unlinkSync(resolved);
+    }
+  } catch {
+    // Ignore file delete error
+  }
+  return found;
+}
+
+export function countAllSoundFavorites(): number {
+  const db = getDb();
+  const row = db.prepare('SELECT COUNT(*) as cnt FROM sound_favorites').get() as { cnt: number };
+  return row.cnt || 0;
 }
 
 export function getUserByIdentifier(identifier: string): UserRecord | null {
@@ -835,3 +1005,36 @@ export function getProcessingHealthMetrics(): {
     lastSuccessAt: lastOkRow?.completed_at || null,
   };
 }
+
+export function getStudioJobMetrics(): {
+  imagePlusSoundTotal: number;
+  imagePlusSoundSuccess: number;
+  videoPlusSoundTotal: number;
+  nativeSoundStickerSuccess: number;
+  failedJobsTotal: number;
+  averageProcessingMs: number;
+} {
+  const db = getDb();
+  const row = db
+    .prepare(`
+      SELECT
+        SUM(CASE WHEN input_type = 'image_audio' THEN 1 ELSE 0 END) as imgTotal,
+        SUM(CASE WHEN input_type = 'image_audio' AND status = 'SUCCESS' THEN 1 ELSE 0 END) as imgSuccess,
+        SUM(CASE WHEN input_type IN ('video', 'video_audio', 'tiktok') AND sound_enabled = 1 THEN 1 ELSE 0 END) as vidTotal,
+        SUM(CASE WHEN sound_mode = 'native_field_134' AND status = 'SUCCESS' THEN 1 ELSE 0 END) as nativeSuccess,
+        SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) as failedTotal,
+        AVG(CASE WHEN status = 'SUCCESS' THEN processing_time_ms ELSE NULL END) as avgMs
+      FROM sticker_jobs
+    `)
+    .get() as Record<string, number | null>;
+
+  return {
+    imagePlusSoundTotal: row?.imgTotal || 0,
+    imagePlusSoundSuccess: row?.imgSuccess || 0,
+    videoPlusSoundTotal: row?.vidTotal || 0,
+    nativeSoundStickerSuccess: row?.nativeSuccess || 0,
+    failedJobsTotal: row?.failedTotal || 0,
+    averageProcessingMs: Math.round(row?.avgMs || 0),
+  };
+}
+
