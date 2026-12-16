@@ -3,8 +3,11 @@ import path from 'node:path';
 import makeWASocket, {
   Browsers,
   DisconnectReason,
+  isJidBroadcast,
+  isJidStatusBroadcast,
   makeCacheableSignalKeyStore,
   useMultiFileAuthState,
+  type CacheStore,
   type WAMessage,
   type WASocket,
   type WAVersion,
@@ -68,6 +71,66 @@ export function isAppStateMissingKeyLog(obj: unknown, msg?: string): boolean {
   const record = obj as Record<string, unknown>;
   const errStr = typeof record.error === 'string' ? record.error : '';
   return errStr.includes('failed to find key') && errStr.includes('to decode');
+}
+
+const TRANSIENT_DECRYPT_PATTERNS = [
+  'No session found to decrypt message',
+  'No SenderKeyRecord found for decryption',
+  'No session record',
+  'Key used already or never filled',
+  'Received message with old counter',
+  'InvalidMessageException',
+  'Bad MAC',
+];
+
+export function extractLogErrorMessage(errVal: unknown): string {
+  if (!errVal) return '';
+  if (errVal instanceof Error) return errVal.message || errVal.name || '';
+  if (typeof errVal === 'string') return errVal;
+  if (typeof errVal === 'object') {
+    const rec = errVal as Record<string, unknown>;
+    if (typeof rec.message === 'string' && rec.message) return rec.message;
+    if (rec.err) return extractLogErrorMessage(rec.err);
+    if (rec.error) return extractLogErrorMessage(rec.error);
+    if (Object.keys(rec).length === 0) return '';
+    return sanitizeErrorMessage(errVal);
+  }
+  return String(errVal);
+}
+
+export function isTransientDecryptErrorMessage(errText: string): boolean {
+  if (!errText) return false;
+  return TRANSIENT_DECRYPT_PATTERNS.some((pattern) => errText.includes(pattern));
+}
+
+export function isNewsletterAckErrorLog(obj: unknown, msg?: string): boolean {
+  if (msg !== 'received error in ack' || !obj || typeof obj !== 'object') return false;
+  const rec = obj as Record<string, unknown>;
+  const attrs = rec.attrs as { from?: unknown } | undefined;
+  return typeof attrs?.from === 'string' && attrs.from.endsWith('@newsletter');
+}
+
+export function isTransientDecryptErrorLog(obj: unknown, msg?: string): boolean {
+  if (msg !== 'failed to decrypt message' || !obj || typeof obj !== 'object') return false;
+  const rec = obj as Record<string, unknown>;
+  const errMsg = extractLogErrorMessage(rec.err ?? rec.error);
+  return isTransientDecryptErrorMessage(errMsg);
+}
+
+export function classifyTransactionRollbackLog(
+  obj: unknown,
+  msg?: string
+): { transient: boolean; reason: string } | null {
+  if (msg !== 'transaction failed, rolling back') return null;
+  const rec = (obj && typeof obj === 'object' ? obj : {}) as Record<string, unknown>;
+  const reason = extractLogErrorMessage(rec.error ?? rec.err);
+  if (isTransientDecryptErrorMessage(reason)) {
+    return { transient: true, reason };
+  }
+  return {
+    transient: false,
+    reason: reason || 'Signal store transaction rolled back',
+  };
 }
 
 export function classifyDisconnectAction(
@@ -148,6 +211,14 @@ export function createBaileysLogger(baseLogger: BaileysLoggerLike): BaileysLogge
         );
         return;
       }
+      if (isNewsletterAckErrorLog(obj, msg)) {
+        const attrs = ((obj as Record<string, unknown>)?.attrs || {}) as Record<string, unknown>;
+        baseLogger.info(
+          { from: attrs.from, msgId: attrs.id, code: attrs.error },
+          'Ignored WhatsApp channel/newsletter ack error'
+        );
+        return;
+      }
       forward(baseLogger.warn, obj, msg);
     },
     error(obj: unknown, msg?: string) {
@@ -166,9 +237,70 @@ export function createBaileysLogger(baseLogger: BaileysLoggerLike): BaileysLogge
         );
         return;
       }
+      if (isTransientDecryptErrorLog(obj, msg)) {
+        const rec = (obj && typeof obj === 'object' ? obj : {}) as Record<string, unknown>;
+        const key = (rec.key && typeof rec.key === 'object' ? rec.key : {}) as Record<string, unknown>;
+        const errMsg = extractLogErrorMessage(rec.err ?? rec.error);
+        baseLogger.info(
+          {
+            chatJid: key.remoteJid,
+            senderJid: rec.author || key.participant,
+            messageType: rec.messageType,
+            reason: errMsg,
+          },
+          'Waiting for Signal/group sender key retry to decrypt message'
+        );
+        return;
+      }
+      const rollbackInfo = classifyTransactionRollbackLog(obj, msg);
+      if (rollbackInfo) {
+        if (rollbackInfo.transient) {
+          baseLogger.info(
+            { reason: rollbackInfo.reason },
+            'Signal key transaction rolled back; Baileys retry recovery will handle it'
+          );
+        } else {
+          baseLogger.error({ err: rollbackInfo.reason }, msg);
+        }
+        return;
+      }
       forward(baseLogger.error, obj, msg);
     },
   };
+}
+
+class InMemoryTtlCacheStore implements CacheStore {
+  private readonly store = new Map<string, { value: unknown; expiresAt: number }>();
+  constructor(
+    private readonly ttlMs: number,
+    private readonly maxEntries = 2000
+  ) {}
+
+  get<T>(key: string): T | undefined {
+    const entry = this.store.get(key);
+    if (!entry) return undefined;
+    if (Date.now() > entry.expiresAt) {
+      this.store.delete(key);
+      return undefined;
+    }
+    return entry.value as T;
+  }
+
+  set<T>(key: string, value: T): void {
+    if (this.store.size >= this.maxEntries) {
+      const oldestKey = this.store.keys().next().value;
+      if (oldestKey !== undefined) this.store.delete(oldestKey);
+    }
+    this.store.set(key, { value, expiresAt: Date.now() + this.ttlMs });
+  }
+
+  del(key: string): void {
+    this.store.delete(key);
+  }
+
+  flushAll(): void {
+    this.store.clear();
+  }
 }
 
 class WhatsAppConnectionManager {
@@ -182,6 +314,8 @@ class WhatsAppConnectionManager {
   private activeWaVersion: WAVersion | null = null;
   private lastMismatchAlertAtMs = 0;
   private messageHandler: IncomingMessageHandler | null = null;
+  private readonly msgRetryCounterCache = new InMemoryTtlCacheStore(60 * 60 * 1000, 2000);
+  private readonly recentMessageCache = new InMemoryTtlCacheStore(30 * 60 * 1000, 600);
 
   private status: WhatsAppRuntimeStatus = {
     connectionState: 'disconnected',
@@ -303,6 +437,12 @@ class WhatsAppConnectionManager {
         markOnlineOnConnect: true,
         syncFullHistory: false,
         generateHighQualityLinkPreview: false,
+        msgRetryCounterCache: this.msgRetryCounterCache,
+        shouldIgnoreJid: (jid) => Boolean(isJidStatusBroadcast(jid) || isJidBroadcast(jid)),
+        getMessage: async (key) => {
+          if (!key?.remoteJid || !key?.id) return undefined;
+          return this.recentMessageCache.get(`${key.remoteJid}:${key.id}`);
+        },
       });
 
       this.sock = sock;
@@ -454,6 +594,11 @@ class WhatsAppConnectionManager {
 
       sock.ev.on('messages.upsert', async (event) => {
         if (this.sock !== sock) return;
+        for (const incoming of event.messages) {
+          if (incoming.key?.remoteJid && incoming.key?.id && incoming.message) {
+            this.recentMessageCache.set(`${incoming.key.remoteJid}:${incoming.key.id}`, incoming.message);
+          }
+        }
         if (event.type !== 'notify' || !this.messageHandler) return;
         this.status.lastIncomingMessageAt = new Date().toISOString();
         try {

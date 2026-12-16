@@ -31,7 +31,9 @@ function mapBroadcastRow(r: Record<string, unknown>): BroadcastRecord {
 export function countEligibleRecipients(): number {
   const db = getDb();
   const row = db
-    .prepare("SELECT COUNT(DISTINCT COALESCE(NULLIF(phone, ''), jid)) as cnt FROM users WHERE announcement_opt_in = 1 AND status = 'ACTIVE'")
+    .prepare(
+      "SELECT COUNT(DISTINCT COALESCE(NULLIF(phone, ''), jid)) as cnt FROM users WHERE announcement_opt_in = 1 AND status = 'ACTIVE' AND jid NOT LIKE '%@newsletter' AND jid NOT LIKE '%@broadcast'"
+    )
     .get() as { cnt: number };
   return row.cnt || 0;
 }
@@ -48,6 +50,8 @@ export function createDraftBroadcast(params: {
     .prepare(`
       SELECT id, jid, phone FROM users
       WHERE announcement_opt_in = 1 AND status = 'ACTIVE'
+        AND jid NOT LIKE '%@newsletter'
+        AND jid NOT LIKE '%@broadcast'
       GROUP BY COALESCE(NULLIF(phone, ''), jid)
       ORDER BY last_seen DESC
     `)
@@ -176,7 +180,13 @@ export async function processBroadcastQueue(): Promise<void> {
           .prepare('SELECT announcement_opt_in, status FROM users WHERE id = ?')
           .get(userId) as { announcement_opt_in: number; status: string } | undefined;
 
-        if (!userRow || !userRow.announcement_opt_in || userRow.status !== 'ACTIVE') {
+        if (
+          !userRow ||
+          !userRow.announcement_opt_in ||
+          userRow.status !== 'ACTIVE' ||
+          jid.endsWith('@newsletter') ||
+          jid.endsWith('@broadcast')
+        ) {
           db.prepare("UPDATE broadcast_recipients SET status = 'SKIPPED', updated_at = ? WHERE id = ?").run(
             new Date().toISOString(),
             recipientId

@@ -71,10 +71,14 @@ const { listBugReports } = await import('../src/server/services/bugReportService
 const { generateWAMessageFromContent, getContentType, normalizeMessageContent } = await import('@whiskeysockets/baileys');
 const {
   classifyDisconnectAction,
+  classifyTransactionRollbackLog,
   createBaileysLogger,
   isAppStateMissingKeyLog,
+  isNewsletterAckErrorLog,
   isStreamRestart515Log,
+  isTransientDecryptErrorLog,
 } = await import('../src/server/bot/connectionManager');
+const { handleIncomingMessages } = await import('../src/server/bot/messageHandler');
 
 test.after(() => {
   fs.rmSync(testRoot, { recursive: true, force: true });
@@ -660,4 +664,130 @@ test('Baileys app-state missing-key logs strip noisy Error stacks while keeping 
   assert.equal(events[1].level, 'info');
   assert.equal(events[1].obj.parked, true);
   assert.equal(events[1].obj.error, undefined);
+});
+
+test('Baileys newsletter ack 401, group skmsg no-session decrypt, and transaction rollback logs are handled cleanly', () => {
+  const newsletterWarn = {
+    attrs: {
+      from: '120363399939365008@newsletter',
+      class: 'message',
+      id: '3EB0817F7B4D904AC81740',
+      error: '401',
+    },
+  };
+  assert.equal(isNewsletterAckErrorLog(newsletterWarn, 'received error in ack'), true);
+  assert.equal(
+    isNewsletterAckErrorLog({ attrs: { from: '628123@s.whatsapp.net', error: '401' } }, 'received error in ack'),
+    false
+  );
+
+  const decryptErrLog = {
+    key: {
+      remoteJid: '120363432528184043@g.us',
+      fromMe: false,
+      id: 'AC5ED66B1632F1FFC0B3DEABF6964F7D',
+      participant: '270312809693321@lid',
+    },
+    err: new Error('No session found to decrypt message'),
+    messageType: 'skmsg',
+    sender: '120363432528184043@g.us',
+    author: '270312809693321@lid',
+  };
+  assert.equal(isTransientDecryptErrorLog(decryptErrLog, 'failed to decrypt message'), true);
+  assert.equal(
+    isTransientDecryptErrorLog({ err: new Error('Unknown e2e type: foo') }, 'failed to decrypt message'),
+    false
+  );
+
+  assert.deepEqual(
+    classifyTransactionRollbackLog({ error: new Error('No session found to decrypt message') }, 'transaction failed, rolling back'),
+    { transient: true, reason: 'No session found to decrypt message' }
+  );
+  assert.deepEqual(
+    classifyTransactionRollbackLog({ error: new Error('ENOSPC: no space left on device') }, 'transaction failed, rolling back'),
+    { transient: false, reason: 'ENOSPC: no space left on device' }
+  );
+
+  const events: Array<{ level: string; obj: Record<string, unknown>; msg?: string }> = [];
+  const fakeBase = {
+    level: 'info',
+    child() {
+      return fakeBase;
+    },
+    trace() {},
+    debug() {},
+    info(o: Record<string, unknown>, msg?: string) {
+      events.push({ level: 'info', obj: o, msg });
+    },
+    warn(o: Record<string, unknown>, msg?: string) {
+      events.push({ level: 'warn', obj: o, msg });
+    },
+    error(o: Record<string, unknown>, msg?: string) {
+      events.push({ level: 'error', obj: o, msg });
+    },
+  };
+
+  const adapted = createBaileysLogger(fakeBase);
+  adapted.warn(newsletterWarn, 'received error in ack');
+  adapted.error({ error: new Error('No session found to decrypt message') }, 'transaction failed, rolling back');
+  adapted.error(decryptErrLog, 'failed to decrypt message');
+  adapted.error({ error: new Error('ENOSPC: no space left on device') }, 'transaction failed, rolling back');
+  adapted.error({ err: new Error('Unknown e2e type: foo') }, 'failed to decrypt message');
+
+  assert.equal(events.length, 5);
+  assert.equal(events[0].level, 'info');
+  assert.equal(events[0].obj.from, '120363399939365008@newsletter');
+  assert.equal(events[1].level, 'info');
+  assert.equal(events[1].obj.reason, 'No session found to decrypt message');
+  assert.equal(events[2].level, 'info');
+  assert.equal(events[2].obj.messageType, 'skmsg');
+  assert.equal(events[2].obj.err, undefined);
+  assert.equal(events[3].level, 'error');
+  assert.equal(events[3].obj.err, 'ENOSPC: no space left on device');
+  assert.equal(events[4].level, 'error');
+});
+
+test('Incoming handler and broadcast service ignore @newsletter and @broadcast JIDs', async () => {
+  const sentCalls: Array<{ jid: string }> = [];
+  const mockSock = {
+    user: { id: '628111111111@s.whatsapp.net' },
+    async sendMessage(jid: string) {
+      sentCalls.push({ jid });
+      return { key: { id: 'SENT-1' } };
+    },
+  } as unknown as import('@whiskeysockets/baileys').WASocket;
+
+  await handleIncomingMessages(mockSock, [
+    {
+      key: {
+        remoteJid: '120363399939365008@newsletter',
+        fromMe: false,
+        id: 'NEWSLETTER-MSG-1',
+      },
+      message: { conversation: 'Channel update' },
+    },
+    {
+      key: {
+        remoteJid: 'status@broadcast',
+        fromMe: false,
+        id: 'STATUS-MSG-1',
+      },
+      message: { conversation: 'Status update' },
+    },
+  ]);
+
+  assert.equal(sentCalls.length, 0);
+
+  // Even if a newsletter JID somehow existed in users, broadcast service must exclude it
+  upsertUserInteraction({
+    jid: '120363399939365008@newsletter',
+    incrementUsage: false,
+  });
+  const eligibleBefore = countEligibleRecipients();
+  const { broadcast, targetCount } = createDraftBroadcast({
+    message: 'Test Exclusion',
+    createdBy: '628111111111',
+  });
+  assert.equal(targetCount, eligibleBefore);
+  cancelBroadcast(broadcast.broadcastId);
 });

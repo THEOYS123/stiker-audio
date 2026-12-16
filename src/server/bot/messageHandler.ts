@@ -5,6 +5,8 @@ import {
   downloadMediaMessage,
   extractMessageContent,
   getContentType,
+  isJidBroadcast,
+  isJidNewsletter,
   type WAMessage,
   type WAMessageKey,
   type WASocket,
@@ -207,7 +209,7 @@ export async function handleIncomingMessages(sock: WASocket, messages: WAMessage
   for (const msg of messages) {
     if (!msg.message || msg.key.fromMe) continue;
     const chatJid = msg.key.remoteJid;
-    if (!chatJid || chatJid === 'status@broadcast') continue;
+    if (!chatJid || isJidBroadcast(chatJid) || isJidNewsletter(chatJid)) continue;
     if (!claimInboundMessageId(msg.key.id)) continue;
 
     let senderIdentity: SenderIdentity;
